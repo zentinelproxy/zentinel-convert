@@ -1,0 +1,12 @@
+# Staff area: office networks only, and a password
+AuthType Basic
+AuthName "Staff only"
+AuthUserFile /home/site/.htpasswd
+Require valid-user
+
+Order allow,deny
+Allow from 203.0.113.0/24 198.51.100.7
+Deny from 203.0.113.66
+
+RewriteEngine On
+RewriteRule ^reports/(\d+)$ /report.php?id=$1 [L]

@@ -1,0 +1,46 @@
+# Typical shared-hosting .htaccess
+Options -Indexes +FollowSymLinks
+DirectoryIndex index.php index.html
+ErrorDocument 404 /errors/404.html
+
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+    RewriteBase /
+
+    # Canonical host
+    RewriteCond %{HTTP_HOST} ^example\.com$ [NC]
+    RewriteRule ^(.*)$ https://www.example.com/$1 [R=301,L]
+
+    # Force HTTPS
+    RewriteCond %{HTTPS} off
+    RewriteRule ^(.*)$ https://%{HTTP_HOST}%{REQUEST_URI} [L,R=301]
+
+    # Block backup and dump files
+    RewriteRule \.(bak|sql|swp)$ - [F]
+
+    # Retired section
+    RewriteRule ^old-shop/ - [G]
+
+    # Pretty URLs
+    RewriteCond %{REQUEST_METHOD} ^(GET|HEAD)$
+    RewriteRule ^blog/([0-9]+)/?$ blog.php?id=$1 [L,QSA]
+
+    # Front controller
+    RewriteRule ^index\.php$ - [L]
+    RewriteCond %{REQUEST_FILENAME} !-f
+    RewriteCond %{REQUEST_FILENAME} !-d
+    RewriteRule . /index.php [L]
+</IfModule>
+
+Redirect 301 /old-page.html https://www.example.com/new-page.html
+Redirect 301 /legacy https://www.example.com/
+RedirectMatch 301 ^/docs/(.*)$ https://docs.example.com/$1
+Redirect gone /retired.html
+
+<Files "wp-config.php">
+    Require all denied
+</Files>
+
+<IfModule mod_headers.c>
+    Header set X-Frame-Options "SAMEORIGIN"
+</IfModule>

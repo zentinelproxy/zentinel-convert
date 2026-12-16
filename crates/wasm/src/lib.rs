@@ -28,7 +28,7 @@ pub fn get_version() -> String {
 /// Get list of supported source formats
 #[wasm_bindgen]
 pub fn get_supported_formats() -> JsValue {
-    let formats = vec!["nginx", "haproxy", "traefik", "caddy", "envoy"];
+    let formats = vec!["nginx", "apache", "haproxy", "traefik", "caddy", "envoy"];
     serde_wasm_bindgen::to_value(&formats).unwrap_or(JsValue::NULL)
 }
 

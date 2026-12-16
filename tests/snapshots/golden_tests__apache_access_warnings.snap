@@ -1,0 +1,8 @@
+---
+source: tests/golden_tests.rs
+expression: warnings
+---
+Warning [line 12] Internal rewrite: the origin receives the rewritten path '/report.php?id=$1', whereas under Apache the application still saw the original REQUEST_URI; the query string in the substitution and [QSA]/[QSD] are passed through as written and may be handled differently
+Info [file] Assumed this .htaccess sits at the document root (URL prefix '/'): per-directory RewriteRule patterns were anchored there
+Error [line 2] Basic authentication (realm "Staff only", user file /home/site/.htpasswd) became an auth agent suggestion only: the converted routes are NOT protected
+Warning [file] Placeholder upstream 'htaccess-origin' (127.0.0.1:8080) stands for the backend that served this directory; requests not handled by a converted rule are forwarded to it
