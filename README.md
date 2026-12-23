@@ -1,8 +1,8 @@
 <p align="center">
   <a href="https://zentinelproxy.io">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/zentinelproxy/design/main/marks/lockup/zentinel-lockup-dark.svg">
-      <img alt="Zentinel" src="https://raw.githubusercontent.com/zentinelproxy/design/main/marks/lockup/zentinel-lockup-light.svg" height="52">
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/zentinelproxy/design/main/marks/readme/zentinel-convert-dark.webp">
+      <img alt="Zentinel config converter: Turns your old config into Zentinel KDL." src="https://raw.githubusercontent.com/zentinelproxy/design/main/marks/readme/zentinel-convert-light.webp">
     </picture>
   </a>
 </p>
@@ -38,6 +38,10 @@ zentinel test -c zentinel.kdl
 
 Or paste a config into [zentinelproxy.io/converter](https://zentinelproxy.io/converter/);
 nothing leaves the browser.
+
+<p align="center">
+  <a href="https://zentinelproxy.io/converter/"><img alt="The config converter: an nginx configuration on the left, the Zentinel KDL it becomes on the right." src=".github/assets/converter.webp" width="760"></a>
+</p>
 
 ## Install
 
