@@ -1,0 +1,6 @@
+# Lock down a private directory
+Order deny,allow
+Deny from all
+
+RewriteEngine On
+RewriteRule ^(.*)$ /maintenance.html [L]

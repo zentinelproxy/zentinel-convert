@@ -1,0 +1,20 @@
+---
+source: tests/golden_tests.rs
+expression: kdl
+---
+schema-version "1.0"
+
+system {
+}
+
+routes {
+    route "htaccess-access-denied" {
+        priority "critical"
+        matches {
+            path-prefix "/"
+        }
+        respond {
+            status 403
+        }
+    }
+}

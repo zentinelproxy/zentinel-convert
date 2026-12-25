@@ -9,7 +9,7 @@
 
 <h3 align="center">Config converter</h3>
 
-<p align="center">Converts nginx, HAProxy, Traefik, Caddy and Envoy configurations into Zentinel KDL, for anyone moving an existing proxy setup to Zentinel.</p>
+<p align="center">Converts nginx, HAProxy, Traefik, Caddy and Envoy configurations, and Apache <code>.htaccess</code> files, into Zentinel KDL, for anyone moving an existing proxy setup to Zentinel.</p>
 
 <p align="center">
   <a href="https://zentinelproxy.io/converter/">Converter in the browser</a> &middot;
@@ -74,7 +74,7 @@ zentinel-convert convert --dry-run nginx.conf             # show, don't write
 
 | Option | Default | Meaning |
 |---|---|---|
-| `-f`, `--format` | auto-detect | `nginx`, `haproxy`, `traefik`, `caddy`, `envoy` |
+| `-f`, `--format` | auto-detect | `nginx`, `apache`, `haproxy`, `traefik`, `caddy`, `envoy` |
 | `-o`, `--output` | stdout | output file |
 | `--follow-includes` | off | follow `include` directives |
 | `--max-include-depth` | `10` | include nesting limit |
@@ -84,9 +84,6 @@ zentinel-convert convert --dry-run nginx.conf             # show, don't write
 | `--comments` | off | add explanatory comments |
 | `--source-refs` | off | add source file references |
 | `--dry-run` | off | print instead of writing |
-
-`--format apache` is accepted by the CLI but there is no Apache parser yet; it
-fails with "Failed to detect configuration format".
 
 ### analyze
 
@@ -204,6 +201,7 @@ route's `agents` reference yourself, or the agent is never called.
 | Traefik | `.yaml`, `.toml` | routers, services, middlewares (v2/v3) |
 | Caddy | `Caddyfile` | sites, `reverse_proxy`, TLS, matchers |
 | Envoy | `.yaml` | listeners, clusters, routes, filters |
+| Apache | `.htaccess` | `RewriteRule`/`RewriteCond`, `Redirect`/`RedirectMatch`, `Require`, `Order`/`Allow`/`Deny`, `AuthType Basic`; `ErrorDocument`, `Options`, `DirectoryIndex` are reported |
 
 ## Limitations
 
@@ -218,6 +216,13 @@ the result shows the gaps a converted config can have:
   accept (`http`, `https`, `h2`, `h3`).
 - nginx `root` locations become static-file routes that require the directory
   to exist on the machine that runs `zentinel test`.
+- Apache `.htaccess` files are flattened into routes: the file is assumed to
+  sit at the document root, and everything its rules do not handle is
+  forwarded to a placeholder upstream `htaccess-origin` (`127.0.0.1:8080`) that
+  you point at the old backend. Basic auth becomes an auth agent suggestion
+  only. Rules that cannot be converted faithfully (file-existence conditions,
+  server variables, `<Files>` sections, ...) are reported as "Could not
+  convert", as errors when access control or authentication is lost.
 
 ## WebAssembly
 

@@ -1,0 +1,19 @@
+---
+source: tests/golden_tests.rs
+expression: warnings
+---
+Error [line 40] Could not convert: <Files "wp-config.php"> section has no route equivalent; its 1 directive(s) were not applied, so the access control inside it is NOT enforced
+Info [line 2] Directory listings stay disabled: Zentinel never generates listings for proxied routes
+Warning [line 2] Could not convert: Options +FollowSymLinks only affect how the origin serves files (directory listings, symlinks, content negotiation, CGI)
+Warning [line 3] Could not convert: DirectoryIndex: index resolution stays with 'htaccess-origin'; a proxy-side rewrite would change the request URI the application sees
+Warning [line 4] Could not convert: ErrorDocument 404: the converter has no error-page mapping
+Warning [line 45] Could not convert: 'Header' has no Zentinel equivalent
+Warning [line 16] Could not convert: RewriteRule: RewriteCond 'RewriteCond %{HTTPS} off' (line 15): %{HTTPS} depends on the listener, not the route
+Warning [line 26] Internal rewrite: the origin receives the rewritten path '/blog.php?id=$1', whereas under Apache the application still saw the original REQUEST_URI; the query string in the substitution and [QSA]/[QSD] are passed through as written and may be handled differently
+Warning [line 32] Could not convert: RewriteRule: RewriteCond 'RewriteCond %{REQUEST_FILENAME} !-f' (line 30): file-system test '!-f' cannot be evaluated by a proxy route
+Info [file] Assumed this .htaccess sits at the document root (URL prefix '/'): per-directory RewriteRule patterns were anchored there
+Warning [line 36] Apache also redirects everything below '/legacy' (appending the rest of the path to the target); only the exact path was converted, sub-paths are forwarded to 'htaccess-origin' unchanged
+Warning [line 37] Could not convert: RedirectMatch: target uses back-references ($N) beyond appending the whole request path
+Info [file] Apache applies these rules strictly in file order; Zentinel orders routes by priority, then match specificity, then declaration order. The converted rules share one priority and are declared in file order, but a later rule with more specific matchers can win over an earlier one
+Warning [file] Placeholder upstream 'htaccess-origin' (127.0.0.1:8080) stands for the backend that served this directory; requests not handled by a converted rule are forwarded to it
+Info [file] Assumed these modules are loaded, so their <IfModule> contents were converted: mod_rewrite.c, mod_headers.c

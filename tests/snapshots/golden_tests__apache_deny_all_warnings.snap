@@ -1,0 +1,5 @@
+---
+source: tests/golden_tests.rs
+expression: warnings
+---
+Info [file] Access is denied for every client, so 1 rewrite/redirect rule(s) can never run and were not converted

@@ -1,0 +1,100 @@
+---
+source: tests/golden_tests.rs
+expression: kdl
+---
+schema-version "1.0"
+
+system {
+}
+
+routes {
+    route "htaccess-001-redirect" {
+        priority "high"
+        matches {
+            path-regex "^/(.*)$"
+            host "example.com"
+        }
+        redirect {
+            url "https://www.example.com"
+            status 301
+            preserve-path #true
+        }
+    }
+    route "htaccess-002-forbidden" {
+        priority "high"
+        matches {
+            path-regex "^/.*?(?:\.(bak|sql|swp)$)"
+        }
+        respond {
+            status 403
+        }
+    }
+    route "htaccess-003-gone" {
+        priority "high"
+        matches {
+            path-regex "^/old-shop/"
+        }
+        respond {
+            status 410
+        }
+    }
+    route "htaccess-004-rewrite" {
+        priority "high"
+        matches {
+            path-regex "^/blog/([0-9]+)/?$"
+            method "GET" "HEAD"
+        }
+        upstream "htaccess-origin"
+        path-rewrite "^/blog/([0-9]+)/?$" "/blog.php?id=${1}"
+    }
+    route "htaccess-005-passthrough" {
+        priority "high"
+        matches {
+            path-regex "^/index\.php$"
+        }
+        upstream "htaccess-origin"
+    }
+    route "htaccess-006-redirect" {
+        priority "high"
+        matches {
+            path "/old-page.html"
+        }
+        redirect {
+            url "https://www.example.com/new-page.html"
+            status 301
+        }
+    }
+    route "htaccess-007-redirect" {
+        priority "high"
+        matches {
+            path "/legacy"
+        }
+        redirect {
+            url "https://www.example.com/"
+            status 301
+        }
+    }
+    route "htaccess-008-gone" {
+        priority "high"
+        matches {
+            path "/retired.html"
+        }
+        respond {
+            status 410
+        }
+    }
+    route "htaccess-default" {
+        priority "normal"
+        matches {
+            path-prefix "/"
+        }
+        upstream "htaccess-origin"
+    }
+}
+
+upstreams {
+    upstream "htaccess-origin" {
+        target "127.0.0.1:8080"
+        load-balancing "round_robin"
+    }
+}

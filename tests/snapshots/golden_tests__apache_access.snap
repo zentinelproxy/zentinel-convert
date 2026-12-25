@@ -1,0 +1,56 @@
+---
+source: tests/golden_tests.rs
+expression: kdl
+---
+schema-version "1.0"
+
+system {
+}
+
+routes {
+    route "htaccess-001-rewrite" {
+        priority "high"
+        matches {
+            path-regex "^/reports/(\d+)$"
+            source-ip-allow "203.0.113.0/24"
+            source-ip-allow "198.51.100.7"
+        }
+        upstream "htaccess-origin"
+        path-rewrite "^/reports/(\d+)$" "/report.php?id=${1}"
+    }
+    route "htaccess-access-allowlist-fallback" {
+        priority "low"
+        matches {
+            path-prefix "/"
+        }
+        respond {
+            status 403
+        }
+    }
+    route "htaccess-access-denylist" {
+        priority "critical"
+        matches {
+            path-prefix "/"
+            source-ip-allow "203.0.113.66"
+        }
+        respond {
+            status 403
+        }
+    }
+    route "htaccess-default" {
+        priority "normal"
+        matches {
+            path-prefix "/"
+            source-ip-allow "203.0.113.0/24"
+            source-ip-allow "198.51.100.7"
+        }
+        upstream "htaccess-origin"
+    }
+}
+
+upstreams {
+    upstream "htaccess-origin" {
+        target "127.0.0.1:8080"
+        load-balancing "round_robin"
+    }
+}
