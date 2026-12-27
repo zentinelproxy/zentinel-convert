@@ -20,6 +20,63 @@ static_resources:
           http_filters:
           - name: envoy.filters.http.rbac
           - name: envoy.filters.http.router
+  - name: certs
+    address: {socket_address: {address: 0.0.0.0, port_value: 8441}}
+    filter_chains:
+    - transport_socket: {name: envoy.transport_sockets.tls, typed_config: {"@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext, require_client_certificate: true}}
+      filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: x
+          route_config:
+            name: r
+            virtual_hosts:
+            - name: certs
+              domains: ["certs.example"]
+              routes:
+              - match: {prefix: "/"}
+                route: {cluster: c}
+          http_filters:
+          - name: envoy.filters.http.router
+  - name: optional
+    address: {socket_address: {address: 0.0.0.0, port_value: 8442}}
+    filter_chains:
+    - transport_socket: {name: envoy.transport_sockets.tls, typed_config: {"@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext, require_client_certificate: false}}
+      filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: x
+          route_config:
+            name: r
+            virtual_hosts:
+            - name: optional
+              domains: ["optional.example"]
+              routes:
+              - match: {prefix: "/"}
+                route: {cluster: c}
+          http_filters:
+          - name: envoy.filters.http.router
+  - name: office
+    address: {socket_address: {address: 0.0.0.0, port_value: 8082}}
+    filter_chains:
+    - filter_chain_match: {source_prefix_ranges: [{address_prefix: 10.0.0.0, prefix_len: 8}]}
+      filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: x
+          route_config:
+            name: r
+            virtual_hosts:
+            - name: office
+              domains: ["office.example"]
+              routes:
+              - match: {prefix: "/"}
+                route: {cluster: c}
+          http_filters:
+          - name: envoy.filters.http.router
   clusters:
   - name: c
     load_assignment:

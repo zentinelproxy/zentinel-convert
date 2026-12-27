@@ -100,7 +100,9 @@ impl Access {
                     }
                 }
                 "internal" => access.others.push(text(d)),
-                "ssl_verify_client" if d.first_arg() == Some("on") => access.others.push(text(d)),
+                "ssl_verify_client" if d.first_arg() == Some("on") => {
+                    access.others.push(AccessRule::client_certificate(text(d)).rule);
+                }
                 "limit_except" => {
                     let inner = Access::default().within(d.block.as_deref().unwrap_or_default());
                     for rule in inner.rules() {

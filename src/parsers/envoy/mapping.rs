@@ -158,7 +158,50 @@ fn extract_routes_from_filter_chain(
         }
     }
     let names = filter_chain.filters.iter().map(|f| f.name.as_deref());
-    protect_routes(names, &mut config.routes[first_route..]);
+    let routes = &mut config.routes[first_route..];
+    protect_routes(names, routes);
+
+    let tls = filter_chain
+        .transport_socket
+        .as_ref()
+        .and_then(|socket| socket.typed_config.as_ref())
+        .and_then(|typed| typed.config.as_ref());
+    if tls.is_some_and(requires_client_certificate) {
+        let rule = AccessRule::client_certificate("require_client_certificate");
+        routes.iter_mut().for_each(|route| route.protect(&rule));
+    }
+
+    let sources: Vec<String> = filter_chain
+        .filter_chain_match
+        .iter()
+        .flat_map(|chain| &chain.source_prefix_ranges)
+        .map(|range| {
+            let address = range.address_prefix.as_deref().unwrap_or("?");
+            match range.prefix_len {
+                Some(len) => format!("{address}/{len}"),
+                None => address.to_string(),
+            }
+        })
+        .collect();
+    if !sources.is_empty() {
+        let rule = AccessRule {
+            rule: format!("source_prefix_ranges {}", sources.join(", ")),
+            auth: false,
+        };
+        routes.iter_mut().for_each(|route| route.protect(&rule));
+    }
+}
+
+/// Whether a TLS context refuses clients without a certificate
+fn requires_client_certificate(tls: &serde_json::Value) -> bool {
+    let value = tls
+        .get("require_client_certificate")
+        .or_else(|| tls.get("requireClientCertificate"));
+    match value {
+        Some(serde_json::Value::Object(wrapped)) => wrapped.get("value") != Some(&false.into()),
+        Some(value) => *value != serde_json::Value::Bool(false) && !value.is_null(),
+        None => false,
+    }
 }
 
 /// Note the filters that refuse requests and have no equivalent here

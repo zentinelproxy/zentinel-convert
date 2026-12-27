@@ -39,6 +39,19 @@ impl Default for Route {
     }
 }
 
+impl AccessRule {
+    /// A rule that asks for a client certificate. An auth agent never sees
+    /// one, but Zentinel can ask for it where a connection begins.
+    pub fn client_certificate(rule: impl std::fmt::Display) -> Self {
+        Self {
+            rule: format!(
+                "{rule} (Zentinel can require client certificates only for a whole listener, with client-auth and ca-file in its tls block)"
+            ),
+            auth: false,
+        }
+    }
+}
+
 impl Route {
     /// Note an access rule that this route is behind
     pub fn protect(&mut self, rule: &AccessRule) {

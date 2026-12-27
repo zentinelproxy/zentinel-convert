@@ -194,6 +194,7 @@ fn conditions(config: &Config, id: &str) -> String {
 fn nginx_access_rules_close_routes() {
     let (config, names) = closed("nginx.conf", AgentMode::Suggest);
     let expected = [
+        "route_certs",
         "route_ht",
         "route_inner",
         "route_key",
@@ -247,7 +248,7 @@ fn caddy_access_rules_close_routes() {
         .iter()
         .filter(|r| r.upstream.is_some())
         .collect();
-    assert_eq!(open.len(), 2);
+    assert_eq!(open.len(), 3);
     assert_eq!(open[0].filters, ["basicauth"]);
     assert!(conditions(&config, &open[1].id).contains("b.example"));
 }
@@ -255,15 +256,19 @@ fn caddy_access_rules_close_routes() {
 #[test]
 fn traefik_access_rules_close_routes() {
     let (config, names) = closed("traefik.yaml", AgentMode::Suggest);
-    assert_eq!(names, ["b", "d"]);
+    assert_eq!(names, ["b", "d", "e", "f", "i"]);
+    // Options that let clients without a certificate in close nothing.
+    assert!(route(&config, "g").upstream.is_some());
+    assert!(route(&config, "h").upstream.is_some());
     assert_eq!(route(&config, "a").filters, ["allow-waf"]);
     assert_eq!(route(&config, "c").filters, ["basic-auth"]);
 }
 
 #[test]
 fn envoy_access_rules_close_routes() {
-    let (_, names) = closed("envoy.yaml", AgentMode::Suggest);
-    assert_eq!(names, ["v-0"]);
+    let (config, names) = closed("envoy.yaml", AgentMode::Suggest);
+    assert_eq!(names, ["certs-0", "office-0", "v-0"]);
+    assert!(route(&config, "optional-0").upstream.is_some());
 }
 
 /// What no parser produces today is still written so that Zentinel reads it.

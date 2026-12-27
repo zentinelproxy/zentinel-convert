@@ -2,24 +2,63 @@
 entryPoints:
   web:
     address: ":80"
+  secure:
+    address: ":8443"
+    http:
+      tls:
+        options: strict
+tls:
+  options:
+    strict:
+      clientAuth:
+        caFiles: ["ca.pem"]
+        clientAuthType: RequireAndVerifyClientCert
+    lax:
+      clientAuth:
+        caFiles: ["ca.pem"]
+        clientAuthType: VerifyClientCertIfGiven
 http:
   routers:
     a:
       rule: "Host(`a.example`)"
       service: s
+      entryPoints: [web]
       middlewares: [allow]
     b:
       rule: "Host(`b.example`)"
       service: s
+      entryPoints: [web]
       middlewares: [digest]
     c:
       rule: "Host(`c.example`)"
       service: s
+      entryPoints: [web]
       middlewares: [grouped]
     d:
       rule: "Host(`d.example`)"
       service: s
+      entryPoints: [web]
       middlewares: [elsewhere@file, hdr]
+    e:
+      rule: "Host(`e.example`)"
+      service: s
+      tls: {options: strict@file}
+    f:
+      rule: "Host(`f.example`)"
+      service: s
+      entryPoints: [secure]
+    g:
+      rule: "Host(`g.example`)"
+      service: s
+      tls: {options: lax}
+    h:
+      rule: "Host(`h.example`)"
+      service: s
+      tls: {}
+    i:
+      rule: "Host(`i.example`)"
+      service: s
+      tls: {options: elsewhere}
   middlewares:
     allow:
       ipAllowList:
