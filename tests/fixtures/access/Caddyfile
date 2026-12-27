@@ -1,0 +1,39 @@
+# Access rules without an equivalent; see tests/loads_in_zentinel.rs
+a.example {
+    basic_auth {
+        bob $2a$14$x
+    }
+    reverse_proxy 10.0.0.1:80
+}
+b.example {
+    @bad path /private/*
+    abort @bad
+    error /secret* "no" 403
+    handle /admin/* {
+        basicauth {
+            bob x
+        }
+        reverse_proxy 10.0.0.2:80
+    }
+    reverse_proxy 10.0.0.1:80
+}
+c.example {
+    tls {
+        client_auth {
+            mode require_and_verify
+        }
+    }
+    route /r/* {
+        abort
+    }
+    reverse_proxy 10.0.0.1:80
+}
+(locked) {
+    basic_auth {
+        bob x
+    }
+}
+d.example {
+    import locked
+    reverse_proxy 10.0.0.1:80
+}

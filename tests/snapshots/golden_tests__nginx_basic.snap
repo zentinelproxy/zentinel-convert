@@ -28,12 +28,14 @@ listeners {
 }
 
 routes {
+    // NOTE: Route route_api_v1 is closed and answers 404: the source protects it with a rule that Zentinel cannot apply: deny 192.168.1.100, deny 10.0.0.50; auth_basic API Access. Once an agent or a firewall does, replace its builtin-handler line with the comment below it
     route "route_api_v1" {
         matches {
             path-prefix "/api/v1/"
             host "api.example.com"
         }
-        upstream "backend"
+        builtin-handler "not-found"
+        // upstream "backend"
         policies {
             timeout-secs 60
         }
@@ -46,16 +48,14 @@ routes {
         }
         builtin-handler "health"
     }
+    // NOTE: Route route_static is closed and answers 404: the source protects it with a rule that Zentinel cannot apply: deny 192.168.1.100, deny 10.0.0.50. Once an agent or a firewall does, replace its builtin-handler line with the comment below it
     route "route_static" {
         matches {
             path-prefix "/static/"
             host "api.example.com"
         }
-        static-files {
-            root "/var/www/html"
-            index "index.html"
-            directory-listing #false
-        }
+        builtin-handler "not-found"
+        // static-files { root "/var/www/html"; index "index.html"; directory-listing #false }
     }
 }
 

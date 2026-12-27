@@ -5,6 +5,7 @@ use super::{
     TraefikConfig,
 };
 use crate::ir::{
+    AccessRule,
     Agent, AgentConfig, AgentDetection, AgentType, AuthAgentConfig, AuthType, AuthTypeConfig,
     BindAddress, CompressionAlgorithm, CompressionFilterConfig, Confidence, ConversionWarning,
     Diagnostics, Endpoint, FailureMode, Filter, FilterConfig, FilterType, HeaderOperation,
@@ -793,32 +794,11 @@ fn map_router(
     let upstream_name = router.service.clone().unwrap_or_default();
 
     // Map middlewares to middleware refs
-    let middleware_refs: Vec<MiddlewareRef> = router
-        .middlewares
-        .iter()
-        .filter_map(|mw_name| {
-            if let Some(mw) = middlewares.get(mw_name) {
-                // Return appropriate middleware name
-                if mw.headers.is_some()
-                    || mw.strip_prefix.is_some()
-                    || mw.add_prefix.is_some()
-                    || mw.compress.is_some()
-                {
-                    return Some(MiddlewareRef::from(mw_name.as_str()));
-                }
-                if mw.rate_limit.is_some() {
-                    return Some(MiddlewareRef::from(format!("{}-ratelimit", mw_name)));
-                }
-                if mw.basic_auth.is_some() || mw.forward_auth.is_some() {
-                    return Some(MiddlewareRef::from(format!("{}-auth", mw_name)));
-                }
-                if mw.ip_white_list.is_some() {
-                    return Some(MiddlewareRef::from(format!("{}-waf", mw_name)));
-                }
-            }
-            None
-        })
-        .collect();
+    let mut middleware_refs = Vec::new();
+    let mut rules = Vec::new();
+    for mw_name in &router.middlewares {
+        resolve_middleware(mw_name, middlewares, 0, &mut middleware_refs, &mut rules);
+    }
 
     // Handle TLS
     if router.tls.is_some() {
@@ -832,7 +812,7 @@ fn map_router(
         );
     }
 
-    Some(Route {
+    let mut route = Route {
         name: name.to_string(),
         priority: router.priority,
         matchers,
@@ -845,7 +825,57 @@ fn map_router(
         middleware: middleware_refs,
         metadata: RouteMetadata::default(),
         source: Some(location),
-    })
+    };
+    rules.iter().for_each(|rule| route.protect(rule));
+    Some(route)
+}
+
+/// Find what a middleware of a router became. One that may refuse requests and
+/// became nothing is an access rule.
+fn resolve_middleware(
+    name: &str,
+    middlewares: &HashMap<String, Middleware>,
+    depth: usize,
+    refs: &mut Vec<MiddlewareRef>,
+    rules: &mut Vec<AccessRule>,
+) {
+    let missing = |what: &str, auth| AccessRule {
+        rule: format!("middleware {name} ({what})"),
+        auth,
+    };
+    // `name@provider`; what another provider defines is not in this file
+    let short = name.strip_suffix("@file").unwrap_or(name);
+    let Some(mw) = middlewares.get(short) else {
+        return rules.push(missing("not defined in this file", false));
+    };
+    for kind in mw.others.keys() {
+        // Everything else Traefik has changes requests or limits their number.
+        if kind == "digestAuth" || kind == "plugin" {
+            rules.push(missing(kind, kind == "digestAuth"));
+        }
+    }
+    if mw.headers.is_some()
+        || mw.strip_prefix.is_some()
+        || mw.add_prefix.is_some()
+        || mw.compress.is_some()
+    {
+        refs.push(MiddlewareRef::from(short));
+    }
+    if mw.rate_limit.is_some() {
+        refs.push(MiddlewareRef::from(format!("{short}-ratelimit")));
+    }
+    if mw.basic_auth.is_some() || mw.forward_auth.is_some() {
+        refs.push(MiddlewareRef::from(format!("{short}-auth")));
+    }
+    if mw.ip_white_list.is_some() {
+        refs.push(MiddlewareRef::from(format!("{short}-waf")));
+    }
+    for inner in mw.chain.iter().flat_map(|chain| &chain.middlewares) {
+        if depth > 8 {
+            return rules.push(missing("a chain that contains itself", false));
+        }
+        resolve_middleware(inner, middlewares, depth + 1, refs, rules);
+    }
 }
 
 /// Parse Traefik rule syntax into route matchers

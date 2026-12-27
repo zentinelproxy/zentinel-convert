@@ -54,8 +54,9 @@ impl AgentDetector {
                         Confidence::High => {
                             if let Some(agent) = suggestion_to_agent(&suggestion) {
                                 // Check if agent already exists
-                                if !config.agents.iter().any(|a| a.name == agent.name) {
-                                    config.agents.push(agent);
+                                match config.agents.iter_mut().find(|a| a.name == agent.name) {
+                                    Some(known) => known.routes.extend(agent.routes),
+                                    None => config.agents.push(agent),
                                 }
                             }
                         }

@@ -47,6 +47,14 @@ routes {
         }
         upstream "static_servers"
     }
+    // NOTE: Route refuse-29 answers 404 with Zentinel's own body; the source answers 401. Zentinel has no setting for a fixed response
+    route "refuse-29" {
+        priority "critical"
+        matches {
+            path-regex "^/admin"
+        }
+        builtin-handler "not-found"
+    }
 }
 
 upstreams {

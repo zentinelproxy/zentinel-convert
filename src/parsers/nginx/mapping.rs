@@ -57,25 +57,87 @@ pub fn map_nginx_to_ir(config: NginxConfig, ctx: &ParseContext) -> Result<ParseO
     })
 }
 
-/// Access rules are not converted, and what they protect is open without them
-fn report_access_rules(block: &[Directive], place: &str, diagnostics: &mut Diagnostics) {
-    for d in block {
-        let restricts = match d.name.as_str() {
-            "allow" | "deny" | "auth_request" => true,
-            "auth_basic" => d.first_arg() != Some("off"),
-            _ => false,
-        };
-        if restricts {
-            diagnostics.warnings.push(ConversionWarning {
-                severity: Severity::Error,
-                source_location: Some(d.location.clone()),
-                source_directive: format!("{} {}", d.name, d.args.join(" ")),
-                message: format!(
-                    "Access rules are not converted: what this one protects in {place} is open"
-                ),
-                suggestion: Some("Restrict it with an agent or in front of Zentinel".to_string()),
+/// The access rules in force in a block. nginx takes a kind of rule from the
+/// block outside only where the block has none of that kind itself.
+#[derive(Debug, Clone, Default)]
+struct Access {
+    /// `allow` and `deny`, when they refuse anyone
+    addresses: Option<String>,
+    /// Checks of who the client is, by directive
+    checks: std::collections::BTreeMap<String, String>,
+    /// Everything else that refuses requests
+    others: Vec<String>,
+}
+
+impl Access {
+    fn within(&self, block: &[Directive]) -> Self {
+        let mut access = self.clone();
+        let text = |d: &Directive| format!("{} {}", d.name, d.args.join(" ")).trim().to_string();
+
+        let addresses: Vec<_> = block
+            .iter()
+            .filter(|d| d.name == "allow" || d.name == "deny")
+            .collect();
+        if !addresses.is_empty() {
+            // The first rule that matches the client decides.
+            let refuses = addresses
+                .iter()
+                .find(|d| d.name == "deny" || d.first_arg() == Some("all"))
+                .is_some_and(|d| d.name == "deny");
+            access.addresses = refuses.then(|| {
+                let rules: Vec<_> = addresses.iter().map(|d| text(d)).collect();
+                rules.join(", ")
             });
         }
+
+        for d in block {
+            match d.name.as_str() {
+                "auth_basic" | "auth_request" | "auth_jwt" => {
+                    if d.first_arg() == Some("off") {
+                        access.checks.remove(&d.name);
+                    } else {
+                        access.checks.insert(d.name.clone(), text(d));
+                    }
+                }
+                "internal" => access.others.push(text(d)),
+                "ssl_verify_client" if d.first_arg() == Some("on") => access.others.push(text(d)),
+                "limit_except" => {
+                    let inner = Access::default().within(d.block.as_deref().unwrap_or_default());
+                    for rule in inner.rules() {
+                        access.others.push(format!("{}: {}", text(d), rule.rule));
+                    }
+                }
+                "if" => {
+                    let refusal = d.block.iter().flatten().find(|inner| {
+                        let status = inner.first_arg().and_then(|s| s.parse::<u16>().ok());
+                        inner.name == "return" && status.is_some_and(|s| s >= 400)
+                    });
+                    if let Some(refusal) = refusal {
+                        access.others.push(format!("{}: {}", text(d), text(refusal)));
+                    }
+                }
+                name if name.starts_with("access_by_lua") => {
+                    access.others.push(name.to_string());
+                }
+                _ => {}
+            }
+        }
+        access
+    }
+
+    fn rules(&self) -> Vec<AccessRule> {
+        let rule = |auth| {
+            move |rule: &String| AccessRule {
+                rule: rule.clone(),
+                auth,
+            }
+        };
+        self.addresses
+            .iter()
+            .chain(&self.others)
+            .map(rule(false))
+            .chain(self.checks.values().map(rule(true)))
+            .collect()
     }
 }
 
@@ -86,7 +148,7 @@ fn process_http_block(
     diagnostics: &mut Diagnostics,
     ctx: &ParseContext,
 ) -> Result<(), ParseError> {
-    report_access_rules(block, "the http block", diagnostics);
+    let access = Access::default().within(block);
 
     // First pass: collect upstreams
     for directive in block {
@@ -102,7 +164,7 @@ fn process_http_block(
     for directive in block {
         match directive.name.as_str() {
             "server" => {
-                process_server_block(directive, config, diagnostics, ctx)?;
+                process_server_block(directive, &access, config, diagnostics, ctx)?;
             }
             "upstream" => {
                 // Already processed
@@ -209,6 +271,7 @@ fn process_upstream(directive: &Directive, diagnostics: &mut Diagnostics) -> Ups
 /// Process a server block
 fn process_server_block(
     directive: &Directive,
+    access: &Access,
     config: &mut ZentinelConfig,
     diagnostics: &mut Diagnostics,
     ctx: &ParseContext,
@@ -218,11 +281,7 @@ fn process_server_block(
         None => return Ok(()),
     };
 
-    let place = match block.iter().find(|d| d.name == "server_name") {
-        Some(names) => format!("server {}", names.args.join(" ")),
-        None => "a server without a name".to_string(),
-    };
-    report_access_rules(block, &place, diagnostics);
+    let access = access.within(block);
 
     // Extract server-level info
     let mut server_names: Vec<String> = Vec::new();
@@ -350,15 +409,39 @@ fn process_server_block(
 
     // Create routes from locations
     for location in locations {
-        let route = process_location(location, &server_names, diagnostics)?;
-        for d in location.block.iter().flatten() {
+        process_locations(location, &server_names, &access, true, config, diagnostics)?;
+    }
+
+    Ok(())
+}
+
+/// Process a location block and those inside it.
+///
+/// Requests for an inner location go to the route of the outer one, so an inner
+/// one becomes a route only where that would let more through.
+fn process_locations(
+    location: &Directive,
+    server_names: &[String],
+    access: &Access,
+    outermost: bool,
+    config: &mut ZentinelConfig,
+    diagnostics: &mut Diagnostics,
+) -> Result<(), ParseError> {
+    let block = location.block.as_deref().unwrap_or_default();
+    let access = access.within(block);
+    let route = process_location(location, server_names, &access, diagnostics)?;
+    let refuses = matches!(route.action, RouteAction::FixedResponse { status_code, .. } if status_code >= 400);
+    if outermost || refuses || !route.metadata.access_rules.is_empty() {
+        for d in block {
             if let ("proxy_pass", Some(url)) = (d.name.as_str(), d.first_arg()) {
                 ensure_upstream(config, url);
             }
         }
         config.routes.push(route);
     }
-
+    for inner in block.iter().filter(|d| d.name == "location") {
+        process_locations(inner, server_names, &access, false, config, diagnostics)?;
+    }
     Ok(())
 }
 
@@ -366,6 +449,7 @@ fn process_server_block(
 fn process_location(
     directive: &Directive,
     server_names: &[String],
+    access: &Access,
     diagnostics: &mut Diagnostics,
 ) -> Result<Route, ParseError> {
     let mut route = Route {
@@ -384,7 +468,10 @@ fn process_location(
 
     route.name = format!("route_{}", sanitize_name(&path));
     route.matchers.push(RouteMatcher::Path(PathMatch {
-        pattern: path.clone(),
+        pattern: match modifier {
+            Some("~*") => format!("(?i){path}"),
+            _ => path.clone(),
+        },
         match_type,
     }));
 
@@ -396,9 +483,12 @@ fn process_location(
         }));
     }
 
+    for rule in access.rules() {
+        route.protect(&rule);
+    }
+
     // Process location block
     if let Some(block) = &directive.block {
-        report_access_rules(block, &format!("route {}", route.name), diagnostics);
         for d in block {
             match d.name.as_str() {
                 "proxy_pass" => {
@@ -482,10 +572,6 @@ fn process_location(
                 "limit_req" => {
                     route.metadata.rate_limit_hint = parse_limit_req(&d.args);
                 }
-                "auth_basic" => {
-                    route.metadata.requires_auth = true;
-                }
-                "allow" | "deny" => {}
                 "proxy_connect_timeout" | "proxy_read_timeout" => {
                     if let Some(timeout) = d.first_arg() {
                         if let RouteAction::Forward {
@@ -640,20 +726,32 @@ mod tests {
     }
 
     #[test]
-    fn ignored_address_rules_are_reported() {
-        let at = || crate::ir::SourceLocation::new("nginx.conf".into(), 1);
-        let directive = |name: &str, arg: &str, block| Directive {
-            name: name.to_string(),
-            args: vec![arg.to_string()],
-            block,
-            location: at(),
+    fn access_rules_are_inherited_until_replaced() {
+        let block = |rules: &str| -> Vec<Directive> {
+            let rule = |line: &str| {
+                let mut words = line.split_whitespace().map(String::from);
+                Directive {
+                    name: words.next().unwrap(),
+                    args: words.collect(),
+                    block: None,
+                    location: crate::ir::SourceLocation::new("nginx.conf".into(), 1),
+                }
+            };
+            rules.split(';').map(str::trim).filter(|l| !l.is_empty()).map(rule).collect()
         };
-        let deny = directive("deny", "all", None);
-        let location = directive("location", "/admin", Some(vec![deny]));
-        let mut diagnostics = Diagnostics::default();
-        process_location(&location, &[], &mut diagnostics).unwrap();
-        assert_eq!(diagnostics.warnings.len(), 1);
-        assert_eq!(diagnostics.warnings[0].severity, Severity::Error);
+        let outer = Access::default().within(&block("deny 10.0.0.1; auth_basic x"));
+        let rules = |inner: &str| -> Vec<String> {
+            let access = outer.within(&block(inner));
+            access.rules().into_iter().map(|r| r.rule).collect()
+        };
+        assert_eq!(rules(""), ["deny 10.0.0.1", "auth_basic x"]);
+        assert_eq!(rules("allow all"), ["auth_basic x"]);
+        assert_eq!(rules("allow all; deny all; auth_basic off"), [""; 0]);
+        assert_eq!(
+            rules("allow 10.0.0.0/8; deny all; auth_basic off"),
+            ["allow 10.0.0.0/8, deny all"]
+        );
+        assert_eq!(rules("allow 10.0.0.0/8; auth_basic off"), [""; 0]);
     }
 
     #[test]

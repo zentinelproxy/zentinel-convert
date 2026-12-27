@@ -35,12 +35,14 @@ routes {
             directory-listing #false
         }
     }
+    // NOTE: Route route_api is closed and answers 404: the source protects it with a rule that Zentinel cannot apply: auth_basic API Access. Once an agent or a firewall does, replace its builtin-handler line with the comment below it
     route "route_api" {
         matches {
             path-prefix "/api/"
             host "api.example.com"
         }
-        upstream "api_backend"
+        builtin-handler "not-found"
+        // upstream "api_backend"
     }
     route "route_static" {
         matches {

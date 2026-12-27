@@ -222,10 +222,24 @@ converted:
   the highest priority. It refuses more than the source, up to the whole site,
   until you narrow it.
 
-This is about conditions on routes. Access rules that stand on their own (nginx
-`allow`, `deny`, `auth_basic` and `auth_request`, HAProxy `http-request deny`,
-`http-request auth` and similar) are not converted. The converter prints an error
-for each one, and what it protects is open until you add that protection.
+Access rules that stand on their own are treated the same way. Zentinel has no
+setting for them, so what they protect is closed until you add the protection:
+
+- A route behind nginx `allow`, `deny`, `auth_basic` or `auth_request`, an Envoy
+  RBAC filter, a Traefik middleware that is not converted, or Caddy `client_auth`
+  answers 404. The line it would have is next to it as a comment. Put an agent or
+  a firewall in front, then replace `builtin-handler` with that line.
+- An authentication rule does not close a route when an authentication agent is
+  on it, for example with `--agents auto`. The agent then needs its own
+  configuration.
+- An HAProxy `http-request deny` or `http-request auth` for certain paths, hosts
+  or methods becomes a route that refuses those requests. Any other condition
+  closes the routes of that frontend or backend.
+- A list of denied addresses also closes the route, because Zentinel cannot check
+  addresses. If you can do without the list, replace the line right away.
+
+Not read at all are client certificates in Traefik TLS options and Envoy
+transport sockets, and files that a Caddy `import` names.
 
 The differences you are most likely to meet:
 

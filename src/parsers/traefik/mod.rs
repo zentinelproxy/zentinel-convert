@@ -295,7 +295,8 @@ pub struct Middleware {
     /// Rate limit
     pub rate_limit: Option<RateLimit>,
 
-    /// IP white list
+    /// IP white list, `ipAllowList` since Traefik 3
+    #[serde(alias = "ipAllowList")]
     pub ip_white_list: Option<IpWhiteList>,
 
     /// Headers
@@ -321,6 +322,20 @@ pub struct Middleware {
 
     /// Circuit breaker
     pub circuit_breaker: Option<CircuitBreaker>,
+
+    /// Other middlewares, in order
+    pub chain: Option<Chain>,
+
+    /// Kinds that are not converted
+    #[serde(flatten)]
+    pub others: HashMap<String, serde_json::Value>,
+}
+
+/// Middleware that stands for several others
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Chain {
+    #[serde(default)]
+    pub middlewares: Vec<String>,
 }
 
 /// Basic auth middleware

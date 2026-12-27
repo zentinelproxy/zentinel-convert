@@ -39,6 +39,16 @@ impl Default for Route {
     }
 }
 
+impl Route {
+    /// Note an access rule that this route is behind
+    pub fn protect(&mut self, rule: &AccessRule) {
+        if !self.metadata.access_rules.contains(rule) {
+            self.metadata.access_rules.push(rule.clone());
+        }
+        self.metadata.requires_auth |= rule.auth;
+    }
+}
+
 /// Route matching condition
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -82,6 +92,28 @@ pub struct PathMatch {
     pub pattern: String,
     /// Match type
     pub match_type: PathMatchType,
+}
+
+impl PathMatch {
+    /// A regex that matches at least the paths this does in the proxies read
+    /// here, for routes that refuse. Zentinel ends a prefix only at a slash,
+    /// and compares paths with their case.
+    pub fn at_least(&self, ignore_case: bool) -> Self {
+        let quoted = regex::escape(&self.pattern);
+        let pattern = match self.match_type {
+            PathMatchType::Prefix => format!("^{quoted}"),
+            PathMatchType::Exact => format!("^{quoted}$"),
+            PathMatchType::Regex => self.pattern.clone(),
+            PathMatchType::Glob => format!("^{}$", quoted.replace(r"\*", ".*")),
+        };
+        Self {
+            pattern: match ignore_case {
+                true => format!("(?i){pattern}"),
+                false => pattern,
+            },
+            match_type: PathMatchType::Regex,
+        }
+    }
 }
 
 /// Path match type
@@ -261,6 +293,21 @@ pub struct RouteMetadata {
     pub requires_auth: bool,
     /// Detected rate limit requirements
     pub rate_limit_hint: Option<RateLimitHint>,
+    /// Access rules of the source that nothing in the output enforces.
+    ///
+    /// Parsers must add a rule here instead of dropping it. A route that has
+    /// one serves nothing until someone puts the protection in place.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub access_rules: Vec<AccessRule>,
+}
+
+/// An access rule that stands on its own, not a condition of a route
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessRule {
+    /// The rule as the source has it
+    pub rule: String,
+    /// Whether it asks who the client is, which an auth agent can do
+    pub auth: bool,
 }
 
 /// Rate limit hint from detection
