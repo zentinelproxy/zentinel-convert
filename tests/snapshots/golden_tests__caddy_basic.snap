@@ -12,6 +12,9 @@ listeners {
         address "0.0.0.0:443"
         protocol "https"
         tls {
+            // NOTE: The source names no certificate and key for listener listener-443. Put them at these paths, or use an acme block to have them issued
+            cert-file "/etc/zentinel/tls/listener-443.crt"
+            key-file "/etc/zentinel/tls/listener-443.key"
         }
     }
     listener "listener-9000" {
@@ -21,43 +24,46 @@ listeners {
 }
 
 routes {
+    // NOTE: Route redirect-61 redirects without the query string of the request, which Zentinel leaves out
     route "redirect-61" {
         matches {
-            host "example.com"
             host "www.example.com"
         }
-        redirect {
-            url "@www"
-            status 302
-        }
+        filters "redirect-61-redirect"
     }
+    // NOTE: Route respond-73 answers 200 with Zentinel's own body; the source answers 200 with the body "OK". Zentinel has no setting for a fixed response
     route "respond-73" {
         matches {
+            path "/health"
             host "example.com"
             host "www.example.com"
         }
-        respond {
-            status 200
-            body "OK"
-        }
+        builtin-handler "health"
     }
     route "route-1" {
         matches {
+            path-prefix "/api/"
             host "api.example.com"
         }
         upstream "upstream-1"
+        filters "basicauth" "forward-auth" "rate-limit"
     }
     route "route-2" {
         matches {
+            path-prefix "/api/"
             host "example.com"
             host "www.example.com"
-            path-prefix "/api/"
         }
         upstream "upstream-2"
     }
     route "route-3" {
+        matches {
+            path-prefix "/"
+        }
         upstream "upstream-3"
+        filters "basicauth-2"
     }
+    // NOTE: Route static-example.com uses only the first index file of index.html, index.htm
     route "static-example.com" {
         priority "low"
         matches {
@@ -66,7 +72,7 @@ routes {
         }
         static-files {
             root "/var/www/html"
-            index "index.html" "index.htm"
+            index "index.html"
             directory-listing #false
         }
     }
@@ -83,8 +89,8 @@ upstreams {
                 path "/health"
                 expected-status 200
             }
-            interval-ms 10000
-            timeout-ms 5000
+            interval-secs 10
+            timeout-secs 5
             healthy-threshold 2
             unhealthy-threshold 3
         }
@@ -100,10 +106,37 @@ upstreams {
 }
 
 filters {
+    filter "basicauth" {
+        type "agent"
+        agent "basicauth"
+        failure-mode "closed"
+    }
+    filter "basicauth-2" {
+        type "agent"
+        agent "basicauth-2"
+        failure-mode "closed"
+    }
+    // NOTE: No route uses filter compression, so it does nothing. Add it to the filters of the routes it is for
     filter "compression" {
-        type "compression"
+        type "compress"
         algorithms "gzip"
         min-size 1024
+    }
+    filter "forward-auth" {
+        type "agent"
+        agent "forward-auth"
+        failure-mode "closed"
+    }
+    filter "rate-limit" {
+        type "agent"
+        agent "rate-limit"
+        failure-mode "open"
+    }
+    filter "redirect-61-redirect" {
+        type "redirect"
+        status-code 301
+        scheme "https"
+        hostname "example.com"
     }
 }
 
@@ -112,31 +145,21 @@ agents {
         type "auth"
         unix-socket path="/run/zentinel/auth.sock"
         timeout-ms 100
-        failure-mode "closed"
-        realm "@admin"
     }
-    agent "basicauth" {
+    agent "basicauth-2" {
         type "auth"
         unix-socket path="/run/zentinel/auth.sock"
         timeout-ms 100
-        failure-mode "closed"
     }
     agent "forward-auth" {
         type "auth"
         unix-socket path="/run/zentinel/forward-auth.sock"
         timeout-ms 100
-        failure-mode "closed"
     }
+    // NOTE: Configure agent rate-limit itself with the limit api_limit: 100 requests per 60000 ms
     agent "rate-limit" {
         type "rate-limit"
         unix-socket path="/run/zentinel/ratelimit.sock"
         timeout-ms 50
-        failure-mode "open"
-        limits {
-            api_limit {
-                rate 100
-                period-ms 60000
-            }
-        }
     }
 }

@@ -26,7 +26,7 @@ zentinelproxy.io](https://zentinelproxy.io/converter/).
 
 The output is a starting point, not a finished config: check it with
 `zentinel test -c <file>` and read it before you deploy it (see
-[Limitations](#limitations)).
+[What the output can and cannot say](#what-the-output-can-and-cannot-say)).
 
 ## Quick start
 
@@ -169,19 +169,16 @@ upstreams {
     upstream "backend" {
         target "10.0.0.1:8080" weight=5
         target "10.0.0.2:8080" weight=3
-        target "10.0.0.3:8080" backup=#true
+        // NOTE: Backup target 10.0.0.3:8080 of upstream backend is left out: Zentinel would send it traffic all the time
         load-balancing "least_connections"
-        connection-pool {
-            max-idle 32
-        }
     }
 }
 ```
 
 and reports two high-confidence rate-limit opportunities (`limit_req_zone`, and
-`limit_req` on `route_api_v1`). Note `backup=#true`: Zentinel does not read a
-`backup` property on targets, so `10.0.0.3` becomes an ordinary target that
-receives traffic.
+`limit_req` on `route_api_v1`). The `NOTE:` comment marks a difference from the
+source, and the same text is printed as a warning; see
+[What the output can and cannot say](#what-the-output-can-and-cannot-say).
 
 ## Agent detection
 
@@ -192,8 +189,11 @@ receives traffic.
 | IP allow/deny lists, scanner User-Agent blocks (sqlmap, nikto, ...), Referer/Origin and Content-Type checks | [WAF](https://registry.zentinelproxy.io/waf/) |
 
 With `--agents auto` the converter writes an `agents { }` block for each
-high-confidence detection, but does not attach the agent to any route; add the
-route's `agents` reference yourself, or the agent is never called.
+high-confidence detection, and a filter of type `agent` that calls it. An agent
+only runs on routes that name its filter. Traefik middlewares, Envoy HTTP
+filters and Caddy site directives are attached to the routes they cover; for the
+others a `NOTE:` says that no route uses the agent, and you add the filter to
+the `filters` line of the routes it is for.
 
 ## Supported formats
 
@@ -205,19 +205,41 @@ route's `agents` reference yourself, or the agent is never called.
 | Caddy | `Caddyfile` | sites, `reverse_proxy`, TLS, matchers |
 | Envoy | `.yaml` | listeners, clusters, routes, filters |
 
-## Limitations
+## What the output can and cannot say
 
-Converting each fixture in `tests/fixtures/` and running `zentinel test -c` on
-the result shows the gaps a converted config can have:
+The output holds only settings that Zentinel reads, and the tests load it with
+Zentinel's own loader. Where the source asks for something Zentinel has no
+setting for, a `NOTE:` comment in the output and a warning say what is
+different. Search the output for `NOTE:` before you use it.
 
-- TLS listeners can come out with a `tls { }` block that has no certificate,
-  which Zentinel rejects: Caddy and Traefik sites that rely on automatic
-  certificates, and HAProxy `bind ... ssl crt <file.pem>` (the combined PEM is
-  not carried over). Add `cert-file`/`key-file` or an `acme` block.
-- Envoy listeners can come out with `protocol "h2c"`, which Zentinel does not
-  accept (`http`, `https`, `h2`, `h3`).
-- nginx `root` locations become static-file routes that require the directory
-  to exist on the machine that runs `zentinel test`.
+Access is never wider than in the source because of a condition that could not be
+converted:
+
+- A route that serves something under a condition Zentinel cannot check (client
+  addresses, a negated ACL, a regex with lookahead) is left out. Its requests go
+  to the other routes, like those of a client that does not meet the condition.
+- A route that refuses requests under such a condition is kept without it, with
+  the highest priority. It refuses more than the source, up to the whole site,
+  until you narrow it.
+
+This is about conditions on routes. Access rules that stand on their own (nginx
+`allow`, `deny`, `auth_basic` and `auth_request`, HAProxy `http-request deny`,
+`http-request auth` and similar) are not converted. The converter prints an error
+for each one, and what it protects is open until you add that protection.
+
+The differences you are most likely to meet:
+
+| Source | Output |
+|---|---|
+| Fixed response | `builtin-handler`: `not-found` (404) for refusals, `health` for a health check |
+| Redirect | `redirect` filter; the query string is not kept |
+| Redirect to https on the same host | left out when a listener has TLS, because Zentinel routes apply to every listener |
+| Path rewrite | `url-rewrite` filter when it replaces the prefix or the whole path; otherwise the path is unchanged |
+| Backup target | left out |
+| TLS without a certificate in the source | placeholder paths under `/etc/zentinel/tls`, for you to fill or replace with an `acme` block |
+
+`zentinel test` also checks this machine: certificates, the `root` of static
+files and the directory of agent sockets have to exist where you run it.
 
 ## WebAssembly
 
@@ -252,7 +274,7 @@ for s in &result.diagnostics.agent_suggestions {
 
 ```sh
 cargo build
-cargo test          # unit tests plus insta snapshot tests in tests/golden_tests.rs
+cargo test          # unit tests, insta snapshots, and tests/loads_in_zentinel.rs
 cargo insta review  # after changing parser or emitter output
 ```
 

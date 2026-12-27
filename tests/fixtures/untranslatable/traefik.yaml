@@ -1,0 +1,30 @@
+# Conditions a Zentinel route cannot check; see tests/loads_in_zentinel.rs
+entryPoints:
+  web:
+    address: ":80"
+http:
+  routers:
+    office:
+      rule: "Host(`internal.example.com`) && ClientIP(`10.0.0.0/8`)"
+      service: internal
+    negated:
+      rule: "!Host(`public.example.com`)"
+      service: internal
+    regexp:
+      rule: "HostRegexp(`^.+\\.example\\.com$`)"
+      service: internal
+    nested:
+      rule: "Host(`a.example.com`) && (Path(`/x`) || ClientIP(`10.0.0.1`))"
+      service: internal
+    either:
+      rule: "Host(`site.example.com`) && PathPrefix(`/a`, `/b`) || Path(`/c`)"
+      service: site
+  services:
+    internal:
+      loadBalancer:
+        servers:
+          - url: "http://10.0.1.1"
+    site:
+      loadBalancer:
+        servers:
+          - url: "http://10.0.3.1:80"

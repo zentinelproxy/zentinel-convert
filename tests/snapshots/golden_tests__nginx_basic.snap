@@ -6,7 +6,6 @@ schema-version "1.0"
 
 system {
     worker-threads 4
-    max-connections 1024
 }
 
 listeners {
@@ -35,17 +34,17 @@ routes {
             host "api.example.com"
         }
         upstream "backend"
-        timeout-ms 60000
+        policies {
+            timeout-secs 60
+        }
     }
+    // NOTE: Route route_health answers 200 with Zentinel's own body; the source answers 200 with the body "OK". Zentinel has no setting for a fixed response
     route "route_health" {
         matches {
             path-prefix "/health"
             host "api.example.com"
         }
-        respond {
-            status 200
-            body "OK"
-        }
+        builtin-handler "health"
     }
     route "route_static" {
         matches {
@@ -64,10 +63,7 @@ upstreams {
     upstream "backend" {
         target "10.0.0.1:8080" weight=5
         target "10.0.0.2:8080" weight=3
-        target "10.0.0.3:8080" backup=#true
+        // NOTE: Backup target 10.0.0.3:8080 of upstream backend is left out: Zentinel would send it traffic all the time
         load-balancing "least_connections"
-        connection-pool {
-            max-idle 32
-        }
     }
 }

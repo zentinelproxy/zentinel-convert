@@ -57,6 +57,28 @@ pub fn map_nginx_to_ir(config: NginxConfig, ctx: &ParseContext) -> Result<ParseO
     })
 }
 
+/// Access rules are not converted, and what they protect is open without them
+fn report_access_rules(block: &[Directive], place: &str, diagnostics: &mut Diagnostics) {
+    for d in block {
+        let restricts = match d.name.as_str() {
+            "allow" | "deny" | "auth_request" => true,
+            "auth_basic" => d.first_arg() != Some("off"),
+            _ => false,
+        };
+        if restricts {
+            diagnostics.warnings.push(ConversionWarning {
+                severity: Severity::Error,
+                source_location: Some(d.location.clone()),
+                source_directive: format!("{} {}", d.name, d.args.join(" ")),
+                message: format!(
+                    "Access rules are not converted: what this one protects in {place} is open"
+                ),
+                suggestion: Some("Restrict it with an agent or in front of Zentinel".to_string()),
+            });
+        }
+    }
+}
+
 /// Process the http block
 fn process_http_block(
     block: &[Directive],
@@ -64,6 +86,8 @@ fn process_http_block(
     diagnostics: &mut Diagnostics,
     ctx: &ParseContext,
 ) -> Result<(), ParseError> {
+    report_access_rules(block, "the http block", diagnostics);
+
     // First pass: collect upstreams
     for directive in block {
         if directive.name == "upstream" {
@@ -194,6 +218,12 @@ fn process_server_block(
         None => return Ok(()),
     };
 
+    let place = match block.iter().find(|d| d.name == "server_name") {
+        Some(names) => format!("server {}", names.args.join(" ")),
+        None => "a server without a name".to_string(),
+    };
+    report_access_rules(block, &place, diagnostics);
+
     // Extract server-level info
     let mut server_names: Vec<String> = Vec::new();
     let mut listen_directives: Vec<&Directive> = Vec::new();
@@ -321,6 +351,11 @@ fn process_server_block(
     // Create routes from locations
     for location in locations {
         let route = process_location(location, &server_names, diagnostics)?;
+        for d in location.block.iter().flatten() {
+            if let ("proxy_pass", Some(url)) = (d.name.as_str(), d.first_arg()) {
+                ensure_upstream(config, url);
+            }
+        }
         config.routes.push(route);
     }
 
@@ -363,6 +398,7 @@ fn process_location(
 
     // Process location block
     if let Some(block) = &directive.block {
+        report_access_rules(block, &format!("route {}", route.name), diagnostics);
         for d in block {
             match d.name.as_str() {
                 "proxy_pass" => {
@@ -449,6 +485,7 @@ fn process_location(
                 "auth_basic" => {
                     route.metadata.requires_auth = true;
                 }
+                "allow" | "deny" => {}
                 "proxy_connect_timeout" | "proxy_read_timeout" => {
                     if let Some(timeout) = d.first_arg() {
                         if let RouteAction::Forward {
@@ -515,6 +552,33 @@ fn extract_upstream_name(url: &str) -> String {
         .to_string()
 }
 
+/// Make sure the target of a `proxy_pass` is defined: it can name a server
+/// directly instead of an `upstream` block
+fn ensure_upstream(config: &mut ZentinelConfig, url: &str) {
+    let name = extract_upstream_name(url);
+    if name.contains('$') {
+        return; // Only known when a request comes in
+    }
+    let upstream = config
+        .upstreams
+        .entry(name.clone())
+        .or_insert_with(|| Upstream {
+            name: name.clone(),
+            endpoints: vec![Endpoint::from(match url.starts_with("https://") {
+                true => format!("https://{name}"),
+                false => name.clone(),
+            })],
+            ..Default::default()
+        });
+    if url.starts_with("https://") && upstream.tls.is_none() {
+        upstream.tls = Some(crate::ir::UpstreamTls {
+            enabled: true,
+            verify: true,
+            ..Default::default()
+        });
+    }
+}
+
 /// Sanitize string for use as identifier
 fn sanitize_name(s: &str) -> String {
     s.chars()
@@ -573,6 +637,23 @@ mod tests {
             extract_upstream_name("http://127.0.0.1:8080"),
             "127.0.0.1:8080"
         );
+    }
+
+    #[test]
+    fn ignored_address_rules_are_reported() {
+        let at = || crate::ir::SourceLocation::new("nginx.conf".into(), 1);
+        let directive = |name: &str, arg: &str, block| Directive {
+            name: name.to_string(),
+            args: vec![arg.to_string()],
+            block,
+            location: at(),
+        };
+        let deny = directive("deny", "all", None);
+        let location = directive("location", "/admin", Some(vec![deny]));
+        let mut diagnostics = Diagnostics::default();
+        process_location(&location, &[], &mut diagnostics).unwrap();
+        assert_eq!(diagnostics.warnings.len(), 1);
+        assert_eq!(diagnostics.warnings[0].severity, Severity::Error);
     }
 
     #[test]

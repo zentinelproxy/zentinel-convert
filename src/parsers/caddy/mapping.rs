@@ -300,89 +300,80 @@ fn process_site_block(
         }
     }
 
+    // Agents of a site guard all of it. One with a matcher asks for less in
+    // Caddy, but its paths need not be those of any route here, and guarding
+    // too much is the safe side.
+    for agent in &mut agents {
+        agent.routes = routes.iter().map(|route: &Route| route.name.clone()).collect();
+    }
+
     (routes, upstreams, filters, agents)
 }
 
 /// Parse matcher directive
 fn parse_matcher_directive(directive: &Directive) -> Vec<RouteMatcher> {
     let mut matchers = Vec::new();
-
-    // Check block for matcher conditions
-    if let Some(block) = &directive.block {
-        for sub in block {
-            match sub.name.as_str() {
-                "path" => {
-                    for arg in &sub.args {
-                        if arg.contains('*') {
-                            matchers.push(RouteMatcher::Path(PathMatch {
-                                pattern: arg.replace("*", ""),
-                                match_type: PathMatchType::Prefix,
-                            }));
-                        } else {
-                            matchers.push(RouteMatcher::Path(PathMatch {
-                                pattern: arg.clone(),
-                                match_type: PathMatchType::Exact,
-                            }));
-                        }
-                    }
-                }
-                "path_regexp" => {
-                    if let Some(pattern) = sub.args.first() {
-                        matchers.push(RouteMatcher::Path(PathMatch {
-                            pattern: pattern.clone(),
-                            match_type: PathMatchType::Regex,
-                        }));
-                    }
-                }
-                "host" => {
-                    let patterns: Vec<String> = sub.args.iter().cloned().collect();
-                    if !patterns.is_empty() {
-                        matchers.push(RouteMatcher::Host(HostMatch {
-                            patterns,
-                            exact: false,
-                        }));
-                    }
-                }
-                "method" => {
-                    let methods: Vec<_> = sub.args.iter()
-                        .filter_map(|m| parse_http_method(m))
-                        .collect();
-                    if !methods.is_empty() {
-                        matchers.push(RouteMatcher::Method { methods });
-                    }
-                }
-                "header" => {
-                    if sub.args.len() >= 2 {
-                        matchers.push(RouteMatcher::Header(crate::ir::HeaderMatch {
-                            name: sub.args[0].clone(),
-                            pattern: sub.args[1].clone(),
-                            regex: false,
-                        }));
-                    }
-                }
-                _ => {}
-            }
-        }
+    // `@name path /api/*`
+    if let Some((kind, args)) = directive.args.split_first() {
+        matchers.push(parse_matcher(kind, args));
     }
-
-    // Also check args for inline path matcher
-    for arg in &directive.args {
-        if arg.starts_with('/') {
-            if arg.contains('*') {
-                matchers.push(RouteMatcher::Path(PathMatch {
-                    pattern: arg.replace("*", ""),
-                    match_type: PathMatchType::Prefix,
-                }));
-            } else {
-                matchers.push(RouteMatcher::Path(PathMatch {
-                    pattern: arg.clone(),
-                    match_type: PathMatchType::Exact,
-                }));
-            }
-        }
+    // `@name { ... }`: every line must hold
+    for sub in directive.block.iter().flatten() {
+        matchers.push(parse_matcher(&sub.name, &sub.args));
     }
-
     matchers
+}
+
+/// Parse one condition of a matcher
+fn parse_matcher(kind: &str, args: &[String]) -> RouteMatcher {
+    let unsupported = || RouteMatcher::Unsupported {
+        description: format!("{kind} {}", args.join(" ")),
+    };
+    match (kind, args) {
+        (_, []) => unsupported(),
+        ("path", _) => RouteMatcher::Or {
+            matchers: args.iter().map(|path| path_matcher(path)).collect(),
+        },
+        ("path_regexp", [pattern] | [_, pattern]) => RouteMatcher::Path(PathMatch {
+            pattern: pattern.clone(),
+            match_type: PathMatchType::Regex,
+        }),
+        ("host", _) => RouteMatcher::Host(HostMatch {
+            patterns: args.to_vec(),
+            exact: false,
+        }),
+        ("method", _) => {
+            let methods: Option<Vec<_>> = args.iter().map(|m| parse_http_method(m)).collect();
+            methods.map_or_else(unsupported, |methods| RouteMatcher::Method { methods })
+        }
+        ("header", [name, value]) if !name.starts_with('!') && !value.contains('*') => {
+            RouteMatcher::Header(crate::ir::HeaderMatch {
+                name: name.clone(),
+                pattern: value.clone(),
+                regex: false,
+            })
+        }
+        ("remote_ip" | "client_ip", _) => RouteMatcher::SourceIp(crate::ir::IpMatch {
+            cidrs: args.to_vec(),
+            allow: true,
+        }),
+        _ => unsupported(),
+    }
+}
+
+/// Convert a path matcher: exact, unless it has a `*`
+fn path_matcher(path: &str) -> RouteMatcher {
+    let (pattern, match_type) = match path.strip_suffix('*') {
+        Some(prefix) if !prefix.contains('*') && prefix.ends_with('/') => {
+            (prefix, PathMatchType::Prefix)
+        }
+        _ if path.contains('*') => (path, PathMatchType::Glob),
+        _ => (path, PathMatchType::Exact),
+    };
+    RouteMatcher::Path(PathMatch {
+        pattern: pattern.to_string(),
+        match_type,
+    })
 }
 
 /// Parse HTTP method
@@ -419,27 +410,16 @@ fn get_directive_matchers(
     }
 
     // Check for named matcher reference
-    if let Some(matcher_ref) = &directive.matcher {
-        if matcher_ref.starts_with('@') {
-            if let Some(named) = named_matchers.get(matcher_ref) {
-                matchers.extend(named.clone());
-            }
-        } else if matcher_ref.starts_with('/') {
-            // Inline path matcher
-            if matcher_ref.contains('*') {
-                matchers.push(RouteMatcher::Path(PathMatch {
-                    pattern: matcher_ref.trim_end_matches('*').to_string(),
-                    match_type: PathMatchType::Prefix,
-                }));
-            } else {
-                matchers.push(RouteMatcher::Path(PathMatch {
-                    pattern: matcher_ref.clone(),
-                    match_type: PathMatchType::Exact,
-                }));
-            }
-        } else if matcher_ref == "*" {
-            // Match all - no additional matchers needed
-        }
+    match directive.matcher.as_deref() {
+        Some(name) if name.starts_with('@') => match named_matchers.get(name) {
+            Some(named) => matchers.extend(named.clone()),
+            None => matchers.push(RouteMatcher::Unsupported {
+                description: format!("matcher {name}"),
+            }),
+        },
+        Some(path) if path.starts_with('/') => matchers.push(path_matcher(path)),
+        // `*` or nothing: every request
+        _ => {}
     }
 
     matchers
@@ -711,7 +691,13 @@ fn process_header_directive(
 
 /// Process basicauth directive
 fn process_basicauth(directive: &Directive, location: &SourceLocation) -> Option<Agent> {
-    let realm = directive.args.first().cloned();
+    // `basicauth [matcher] [hash [realm]]`
+    let realm = directive
+        .args
+        .iter()
+        .filter(|arg| !arg.starts_with(['@', '/', '*']))
+        .nth(1)
+        .cloned();
 
     Some(Agent {
         name: "basicauth".to_string(),
@@ -962,7 +948,11 @@ fn process_redir(
     let status_code = directive
         .args
         .get(1)
-        .and_then(|s| s.parse().ok())
+        .and_then(|s| match s.as_str() {
+            "permanent" => Some(301),
+            "temporary" => Some(302),
+            code => code.parse().ok(),
+        })
         .unwrap_or(302);
 
     let matchers = get_directive_matchers(directive, host_patterns, named_matchers);
@@ -989,12 +979,16 @@ fn process_respond(
     named_matchers: &HashMap<String, Vec<RouteMatcher>>,
     ctx: &ParseContext,
 ) -> Option<Route> {
-    let body = directive.args.first().cloned();
-    let status_code = directive
-        .args
-        .get(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(200);
+    // `respond "text" 200`, or a status alone
+    let (body, status_code) = match directive.args.as_slice() {
+        [status] if status.len() == 3 && status.parse::<u16>().is_ok() => {
+            (None, status.parse().unwrap_or(200))
+        }
+        args => (
+            args.first().cloned(),
+            args.get(1).and_then(|s| s.parse().ok()).unwrap_or(200),
+        ),
+    };
 
     let matchers = get_directive_matchers(directive, host_patterns, named_matchers);
 

@@ -6,7 +6,6 @@ schema-version "1.0"
 
 system {
     worker-threads 0
-    max-connections 10000
 }
 
 listeners {
@@ -18,6 +17,9 @@ listeners {
         address "0.0.0.0:8443"
         protocol "h2"
         tls {
+            // NOTE: The source names no certificate and key for listener listener_https_listener. Put them at these paths, or use an acme block to have them issued
+            cert-file "/etc/zentinel/tls/listener_https_listener.crt"
+            key-file "/etc/zentinel/tls/listener_https_listener.key"
         }
     }
 }
@@ -25,47 +27,45 @@ listeners {
 routes {
     route "admin_route" {
         matches {
-            host "admin.example.com"
             path-prefix "/"
+            host "admin.example.com"
             header "X-Admin-Token" "secret123"
         }
         upstream "admin_backend"
+        filters "ext-authz" "ratelimit"
     }
     route "api_route" {
         matches {
-            host "api.example.com"
             path-prefix "/api"
+            host "api.example.com"
         }
         upstream "api_backend"
-        path-rewrite "^/.*" "/"
-        timeout-ms 30000
+        policies {
+            timeout-secs 30
+        }
+        filters "ext-authz" "ratelimit" "headers-api_host-request" "headers-api_host-response" "api_route-rewrite"
     }
     route "default_route" {
         matches {
+            path-prefix "/"
             host "example.com"
             host "www.example.com"
-            path-prefix "/"
         }
         upstream "web_backend"
-        timeout-ms 10000
-    }
-    route "secure_host-0" {
-        matches {
-            path-prefix "/"
+        policies {
+            timeout-secs 10
         }
-        redirect {
-            url "/"
-            status 301
-            preserve-path #true
-        }
+        filters "ext-authz" "ratelimit"
     }
+    // NOTE: Route secure_host-0, a redirect to https, is left out: Zentinel routes apply to every listener, so on https it would redirect to itself without end. Plain http requests are NOT redirected
     route "static_assets" {
         matches {
+            path-prefix "/static/"
             host "example.com"
             host "www.example.com"
-            path-prefix "/static/"
         }
         upstream "static_backend"
+        filters "ext-authz" "ratelimit"
     }
 }
 
@@ -84,13 +84,10 @@ upstreams {
                 path "/health"
                 expected-status 200
             }
-            interval-ms 10000
-            timeout-ms 5000
+            interval-secs 10
+            timeout-secs 5
             healthy-threshold 2
             unhealthy-threshold 3
-        }
-        connection-pool {
-            max-connections 1000
         }
     }
     upstream "auth_service" {
@@ -111,8 +108,8 @@ upstreams {
         load-balancing "least_connections"
         health-check {
             type "tcp"
-            interval-ms 5000
-            timeout-ms 3000
+            interval-secs 5
+            timeout-secs 3
             healthy-threshold 2
             unhealthy-threshold 2
         }
@@ -120,14 +117,33 @@ upstreams {
 }
 
 filters {
-    filter "headers-api_host" {
+    filter "api_route-rewrite" {
+        type "url-rewrite"
+        replace-prefix-match "/"
+    }
+    filter "ext-authz" {
+        type "agent"
+        agent "ext-authz"
+        failure-mode "closed"
+    }
+    filter "headers-api_host-request" {
         type "headers"
-        request {
-            set "X-Request-Start" "%START_TIME%"
+        phase "request"
+        set {
+            "X-Request-Start" "%START_TIME%"
         }
-        response {
-            set "X-Envoy-Upstream-Service-Time" "%RESP(X-ENVOY-UPSTREAM-SERVICE-TIME)%"
+    }
+    filter "headers-api_host-response" {
+        type "headers"
+        phase "response"
+        set {
+            "X-Envoy-Upstream-Service-Time" "%RESP(X-ENVOY-UPSTREAM-SERVICE-TIME)%"
         }
+    }
+    filter "ratelimit" {
+        type "agent"
+        agent "ratelimit"
+        failure-mode "open"
     }
 }
 
@@ -136,12 +152,10 @@ agents {
         type "auth"
         unix-socket path="/run/zentinel/ext-authz.sock"
         timeout-ms 100
-        failure-mode "closed"
     }
     agent "ratelimit" {
         type "rate-limit"
         unix-socket path="/run/zentinel/ratelimit.sock"
         timeout-ms 50
-        failure-mode "open"
     }
 }

@@ -53,6 +53,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 pretty_assertions = "1.4"
 insta = { version = "1.38", features = ["yaml"] }
 tempfile = "3.10"
+zentinel-config = { version = "0.6.92", default-features = false }
+zentinel-common = { version = "0.6.92", default-features = false }
 
 [[bin]]
 name = "zentinel-convert"

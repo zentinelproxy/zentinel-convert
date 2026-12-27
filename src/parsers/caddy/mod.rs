@@ -43,6 +43,28 @@ pub struct LogConfig {
     pub level: Option<String>,
 }
 
+/// Whether a word names a kind of request matcher, as in `@name <kind> ...`
+fn is_matcher_type(word: &str) -> bool {
+    matches!(
+        word,
+        "client_ip"
+            | "expression"
+            | "file"
+            | "header"
+            | "header_regexp"
+            | "host"
+            | "method"
+            | "not"
+            | "path"
+            | "path_regexp"
+            | "protocol"
+            | "query"
+            | "remote_ip"
+            | "vars"
+            | "vars_regexp"
+    )
+}
+
 /// Site block (address matcher + directives)
 #[derive(Debug, Clone)]
 pub struct SiteBlock {

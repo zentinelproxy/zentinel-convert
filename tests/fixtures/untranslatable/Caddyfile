@@ -1,0 +1,23 @@
+# Conditions a Zentinel route cannot check; see tests/loads_in_zentinel.rs
+internal.example.com {
+    @office remote_ip 10.0.0.0/8
+    reverse_proxy @office 10.0.1.1:80
+    @outside not remote_ip 10.0.0.0/8
+    respond @outside 403
+    @missing expression {path}.endsWith("x")
+    reverse_proxy @missing 10.0.1.1:80
+    reverse_proxy @undefined 10.0.1.1:80
+}
+
+site.example.com {
+    forward_auth http://auth:8080
+    @api {
+        path /api/* /v2/*
+        method GET POST
+    }
+    reverse_proxy @api 10.0.3.1:80
+    respond /hello "Hello" 200
+    respond /healthz 200
+    redir /old https://site.example.com/new permanent
+    reverse_proxy https://origin.example.net
+}

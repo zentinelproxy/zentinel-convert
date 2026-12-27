@@ -326,6 +326,11 @@ impl CaddyParser {
 
         let first = &parts[0];
 
+        // `@name path /api/*` defines a matcher
+        if first.starts_with('@') && parts.get(1).is_some_and(|p| super::is_matcher_type(p)) {
+            return (first.clone(), None, parts[1..].to_vec());
+        }
+
         // Check for matcher prefix (starts with @ or *)
         if first.starts_with('@') || first.starts_with('*') || first.starts_with('/') {
             // This is a matcher, next part is directive name
@@ -338,7 +343,22 @@ impl CaddyParser {
         }
 
         let name = first.clone();
-        let args = parts[1..].to_vec();
+        let mut args = parts[1..].to_vec();
+
+        // `redir @www https://example.com`: the first argument is a matcher.
+        // `redir /new` has none, only a target.
+        let takes_matcher = matches!(
+            name.as_str(),
+            super::directives::REVERSE_PROXY
+                | super::directives::FILE_SERVER
+                | super::directives::RESPOND
+                | super::directives::HANDLE
+        ) || (name == super::directives::REDIR && args.len() > 1);
+        let is_matcher = |arg: &String| arg.starts_with(['@', '/']) || arg == "*";
+        if takes_matcher && args.first().is_some_and(is_matcher) {
+            let matcher = args.remove(0);
+            return (name, Some(matcher), args);
+        }
         (name, None, args)
     }
 

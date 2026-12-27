@@ -6,7 +6,6 @@ schema-version "1.0"
 
 system {
     worker-threads 0
-    max-connections 2048
 }
 
 listeners {
@@ -57,9 +56,6 @@ upstreams {
         target "10.0.1.1:8080" weight=5
         target "10.0.1.2:8080" weight=3
         load-balancing "least_connections"
-        connection-pool {
-            max-idle 16
-        }
     }
     upstream "static_backend" {
         target "10.0.2.1:80"

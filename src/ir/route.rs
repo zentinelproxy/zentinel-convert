@@ -59,6 +59,11 @@ pub enum RouteMatcher {
     And { matchers: Vec<RouteMatcher> },
     /// Logical OR of matchers
     Or { matchers: Vec<RouteMatcher> },
+    /// A condition of the source that was read but has no equivalent here.
+    ///
+    /// Parsers must add this instead of dropping the condition: a route that
+    /// lost one matches more requests than the source meant it to.
+    Unsupported { description: String },
 }
 
 /// Host matching
