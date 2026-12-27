@@ -19,6 +19,15 @@ pub fn map_haproxy_to_ir(config: HAProxyConfig, _ctx: &ParseContext) -> Result<P
     // Process defaults section
     let defaults = config.defaults.as_ref();
 
+    for section in defaults
+        .into_iter()
+        .chain(&config.frontends)
+        .chain(&config.backends)
+        .chain(&config.listens)
+    {
+        report_access_rules(section, &mut diagnostics);
+    }
+
     // Process backends first to have upstreams ready
     for backend in &config.backends {
         if let Some(name) = &backend.name {
@@ -53,7 +62,24 @@ pub fn map_haproxy_to_ir(config: HAProxyConfig, _ctx: &ParseContext) -> Result<P
 struct AclDefinition {
     name: String,
     acl_type: String,
-    pattern: String,
+    patterns: Vec<String>,
+}
+
+impl AclDefinition {
+    /// Read `<criterion> [flags] <value> ...`
+    fn parse(name: &str, words: &[String]) -> Self {
+        let mut patterns = words.get(1..).unwrap_or_default();
+        // Letter case: hosts never depend on it, and for the rest matching it
+        // exactly only makes the condition narrower.
+        while patterns.first().is_some_and(|w| w == "-i" || w == "--") {
+            patterns = &patterns[1..];
+        }
+        Self {
+            name: name.to_string(),
+            acl_type: words.first().cloned().unwrap_or_default(),
+            patterns: patterns.to_vec(),
+        }
+    }
 }
 
 /// Collect ACL definitions from a section
@@ -61,15 +87,49 @@ fn collect_acls(section: &Section, acls: &mut HashMap<String, AclDefinition>) {
     for directive in section.find_all_directives("acl") {
         if directive.args.len() >= 2 {
             let name = directive.args[0].clone();
-            let acl_type = directive.args[1].clone();
-            let pattern = directive.args.get(2).cloned().unwrap_or_default();
-
-            acls.insert(name.clone(), AclDefinition {
-                name,
-                acl_type,
-                pattern,
-            });
+            let acl = AclDefinition::parse(&name, &directive.args[1..]);
+            acls.insert(name, acl);
         }
+    }
+}
+
+/// Access rules are not converted, and what they protect is open without them
+fn report_access_rules(section: &Section, diagnostics: &mut Diagnostics) {
+    for directive in &section.directives {
+        // `tcp-request connection reject`, but `http-request deny`
+        let action = match directive.name.as_str() {
+            "http-request" => directive.first_arg(),
+            "tcp-request" => directive.args.iter().map(String::as_str).find(|a| *a == "reject"),
+            "block" => Some("deny"),
+            _ => None,
+        };
+        let (agent_type, confidence) = match action {
+            Some("auth") => (AgentType::Auth, Confidence::High),
+            Some("deny" | "reject" | "silent-drop" | "tarpit") => {
+                (AgentType::Waf, Confidence::Medium)
+            }
+            _ => continue,
+        };
+        let rule = format!("{} {}", directive.name, directive.args_str());
+        diagnostics.agent_suggestions.push(AgentSuggestion {
+            agent_type,
+            confidence,
+            reason: format!("{rule} detected"),
+            source_locations: vec![directive.location.clone()],
+            ..Default::default()
+        });
+        diagnostics.warnings.push(ConversionWarning {
+            severity: Severity::Error,
+            source_location: Some(directive.location.clone()),
+            source_directive: rule,
+            message: format!(
+                "Access rules are not converted: what this one protects in {} {} is open",
+                section.section_type,
+                section.name.as_deref().unwrap_or_default()
+            )
+            .replace("  ", " "),
+            suggestion: Some("Restrict it with an agent or in front of Zentinel".to_string()),
+        });
     }
 }
 
@@ -281,26 +341,6 @@ fn process_frontend(
                     config.routes.push(route);
                 }
             }
-            "http-request deny" | "http-request reject" => {
-                // WAF-like behavior
-                diagnostics.agent_suggestions.push(AgentSuggestion {
-                    agent_type: AgentType::Waf,
-                    confidence: Confidence::Medium,
-                    reason: format!("{} directive detected", directive.name),
-                    source_locations: vec![directive.location.clone()],
-                    ..Default::default()
-                });
-            }
-            "http-request auth" => {
-                // Auth detection
-                diagnostics.agent_suggestions.push(AgentSuggestion {
-                    agent_type: AgentType::Auth,
-                    confidence: Confidence::High,
-                    reason: "http-request auth directive detected".to_string(),
-                    source_locations: vec![directive.location.clone()],
-                    ..Default::default()
-                });
-            }
             "stick-table" => {
                 // Rate limiting via stick tables
                 diagnostics.agent_suggestions.push(AgentSuggestion {
@@ -421,8 +461,10 @@ fn create_listener_from_bind(
         for (i, arg) in bind.args.iter().enumerate() {
             if arg == "crt" {
                 if let Some(cert) = bind.args.get(i + 1) {
+                    // HAProxy keeps the key in the same file.
                     listener.tls = Some(TlsConfig {
                         cert_path: Some(cert.into()),
+                        key_path: Some(cert.into()),
                         ..Default::default()
                     });
                 }
@@ -463,21 +505,13 @@ fn create_route_from_use_backend(
         ..Default::default()
     };
 
-    // Parse ACL conditions: use_backend backend if acl1 acl2 ...
-    // Look for "if" keyword
-    if let Some(if_pos) = directive.args.iter().position(|a| a == "if") {
-        for acl_name in directive.args.iter().skip(if_pos + 1) {
-            // Skip logical operators
-            if acl_name == "or" || acl_name == "||" || acl_name == "!" {
-                continue;
-            }
-
-            if let Some(acl) = acls.get(acl_name) {
-                if let Some(matcher) = acl_to_matcher(acl) {
-                    route.matchers.push(matcher);
-                }
-            }
-        }
+    // use_backend backend if acl1 !acl2 or { path_beg /x }
+    match directive.args.get(1).map(String::as_str) {
+        None => {}
+        Some("if") => route.matchers = parse_condition(&directive.args[2..], acls),
+        Some(_) => route.matchers.push(RouteMatcher::Unsupported {
+            description: directive.args[1..].join(" "),
+        }),
     }
 
     diagnostics.converted.push(ConvertedItem {
@@ -489,64 +523,124 @@ fn create_route_from_use_backend(
     route
 }
 
-/// Convert an ACL definition to a route matcher
-fn acl_to_matcher(acl: &AclDefinition) -> Option<RouteMatcher> {
-    match acl.acl_type.as_str() {
-        "path_beg" | "path_sub" | "path" => {
-            let match_type = match acl.acl_type.as_str() {
-                "path_beg" => PathMatchType::Prefix,
-                "path" => PathMatchType::Exact,
-                _ => PathMatchType::Prefix,
-            };
-            Some(RouteMatcher::Path(PathMatch {
-                pattern: acl.pattern.clone(),
-                match_type,
-            }))
+/// Convert the condition after `if`: ACLs that must all hold, or, separated by
+/// `or`, alternatives
+fn parse_condition(words: &[String], acls: &HashMap<String, AclDefinition>) -> Vec<RouteMatcher> {
+    let mut alternatives: Vec<Vec<RouteMatcher>> = vec![Vec::new()];
+    let mut words = words.iter();
+    let mut negated = false;
+    while let Some(word) = words.next() {
+        if word == "or" || word == "||" {
+            alternatives.push(Vec::new());
+            continue;
         }
-        "path_reg" => Some(RouteMatcher::Path(PathMatch {
-            pattern: acl.pattern.clone(),
-            match_type: PathMatchType::Regex,
-        })),
-        "hdr" | "hdr_beg" | "hdr_end" | "hdr_sub" => {
-            // Header matching - pattern format is usually "header_name value"
-            let parts: Vec<&str> = acl.pattern.split_whitespace().collect();
-            if parts.len() >= 2 {
-                Some(RouteMatcher::Header(HeaderMatch {
-                    name: parts[0].to_string(),
-                    pattern: parts[1..].join(" "),
-                    regex: acl.acl_type == "hdr_reg",
-                }))
-            } else {
-                None
+        let name = word.trim_start_matches('!');
+        negated |= name.len() < word.len();
+        if name.is_empty() {
+            continue;
+        }
+        let matcher = if name == "{" {
+            let inline: Vec<String> = words.by_ref().take_while(|w| *w != "}").cloned().collect();
+            acl_to_matcher(&AclDefinition::parse("{ }", &inline))
+        } else {
+            match acls.get(name) {
+                Some(acl) => acl_to_matcher(acl),
+                None => RouteMatcher::Unsupported {
+                    description: format!("ACL {name}"),
+                },
             }
-        }
-        "hdr_dom" | "hdr(host)" => {
-            Some(RouteMatcher::Host(HostMatch {
-                patterns: vec![acl.pattern.clone()],
+        };
+        alternatives.last_mut().unwrap().push(if negated {
+            RouteMatcher::Unsupported {
+                description: format!("not ACL {name}"),
+            }
+        } else {
+            matcher
+        });
+        negated = false;
+    }
+    if alternatives.len() == 1 {
+        return alternatives.remove(0);
+    }
+    vec![RouteMatcher::Or {
+        matchers: alternatives
+            .into_iter()
+            .map(|matchers| RouteMatcher::And { matchers })
+            .collect(),
+    }]
+}
+
+/// Convert an ACL definition to a route matcher
+fn acl_to_matcher(acl: &AclDefinition) -> RouteMatcher {
+    let unsupported = || RouteMatcher::Unsupported {
+        description: format!("ACL {}: {} {}", acl.name, acl.acl_type, acl.patterns.join(" ")),
+    };
+    // Any other flag changes what the values mean.
+    if acl.patterns.is_empty() || acl.patterns[0].starts_with('-') {
+        return unsupported();
+    }
+
+    let paths = |match_type| RouteMatcher::Or {
+        matchers: acl
+            .patterns
+            .iter()
+            .map(|pattern| {
+                RouteMatcher::Path(PathMatch {
+                    pattern: pattern.clone(),
+                    match_type,
+                })
+            })
+            .collect(),
+    };
+    let (fetch, argument) = match acl.acl_type.split_once('(') {
+        Some((fetch, rest)) => (fetch, rest.trim_end_matches(')')),
+        None => (acl.acl_type.as_str(), ""),
+    };
+    match (fetch, argument) {
+        ("path_beg", "") => paths(PathMatchType::Prefix),
+        ("path", "") => paths(PathMatchType::Exact),
+        ("path_reg", "") => paths(PathMatchType::Regex),
+        ("hdr" | "req.hdr", name) if name.eq_ignore_ascii_case("host") => {
+            RouteMatcher::Host(HostMatch {
+                patterns: acl.patterns.clone(),
                 exact: false,
-            }))
+            })
         }
-        "src" => {
-            // Source IP matching
-            Some(RouteMatcher::SourceIp(IpMatch {
-                cidrs: vec![acl.pattern.clone()],
-                allow: true,
-            }))
+        ("hdr" | "req.hdr", name) if !name.is_empty() && !name.contains(',') => RouteMatcher::Or {
+            matchers: acl
+                .patterns
+                .iter()
+                .map(|pattern| {
+                    RouteMatcher::Header(HeaderMatch {
+                        name: name.to_string(),
+                        pattern: pattern.clone(),
+                        regex: false,
+                    })
+                })
+                .collect(),
+        },
+        ("src", "") => RouteMatcher::SourceIp(IpMatch {
+            cidrs: acl.patterns.clone(),
+            allow: true,
+        }),
+        ("method", "") => {
+            let methods: Option<Vec<_>> = acl
+                .patterns
+                .iter()
+                .map(|method| match method.to_uppercase().as_str() {
+                    "GET" => Some(HttpMethod::Get),
+                    "POST" => Some(HttpMethod::Post),
+                    "PUT" => Some(HttpMethod::Put),
+                    "DELETE" => Some(HttpMethod::Delete),
+                    "PATCH" => Some(HttpMethod::Patch),
+                    "HEAD" => Some(HttpMethod::Head),
+                    "OPTIONS" => Some(HttpMethod::Options),
+                    _ => None,
+                })
+                .collect();
+            methods.map_or_else(unsupported, |methods| RouteMatcher::Method { methods })
         }
-        "method" => {
-            let method = match acl.pattern.to_uppercase().as_str() {
-                "GET" => HttpMethod::Get,
-                "POST" => HttpMethod::Post,
-                "PUT" => HttpMethod::Put,
-                "DELETE" => HttpMethod::Delete,
-                "PATCH" => HttpMethod::Patch,
-                "HEAD" => HttpMethod::Head,
-                "OPTIONS" => HttpMethod::Options,
-                _ => return None,
-            };
-            Some(RouteMatcher::Method { methods: vec![method] })
-        }
-        _ => None,
+        _ => unsupported(),
     }
 }
 
@@ -599,6 +693,56 @@ mod tests {
         assert_eq!(parse_haproxy_time(Some("5s")), Some(5000));
         assert_eq!(parse_haproxy_time(Some("1m")), Some(60000));
         assert_eq!(parse_haproxy_time(Some("5000")), Some(5000));
+    }
+
+    #[test]
+    fn ignored_access_rules_are_reported() {
+        let rule = |name: &str, args: &str| {
+            crate::parsers::haproxy::Directive::new(name, 1, "haproxy.cfg".into())
+                .with_args(args.split_whitespace().map(String::from).collect())
+        };
+        let section = Section {
+            section_type: SectionType::Backend,
+            name: Some("app".to_string()),
+            directives: vec![
+                rule("http-request", "deny if bad"),
+                rule("http-request", "auth realm x unless known"),
+                rule("tcp-request", "connection reject if bad"),
+                rule("http-request", "set-header X-A deny"),
+            ],
+            location: SourceLocation::new("haproxy.cfg".into(), 1),
+        };
+        let mut diagnostics = Diagnostics::default();
+        report_access_rules(&section, &mut diagnostics);
+        assert_eq!(diagnostics.warnings.len(), 3);
+        assert_eq!(diagnostics.agent_suggestions.len(), 3);
+    }
+
+    #[test]
+    fn conditions_are_never_dropped() {
+        let words = |s: &str| -> Vec<String> { s.split_whitespace().map(String::from).collect() };
+        let mut acls = HashMap::new();
+        for (name, acl) in [
+            ("api", "hdr(host) -i api.example.com www.example.com"),
+            ("office", "src 10.0.0.0/8"),
+            ("file", "src -f /etc/list"),
+        ] {
+            acls.insert(name.to_string(), AclDefinition::parse(name, &words(acl)));
+        }
+        let read = |s: &str| parse_condition(&words(s), &acls);
+
+        assert!(matches!(&read("api")[..], [RouteMatcher::Host(h)]
+            if h.patterns == ["api.example.com", "www.example.com"]));
+        assert!(matches!(&read("api office")[..],
+            [RouteMatcher::Host(_), RouteMatcher::SourceIp(_)]));
+        for condition in ["!office", "! office", "missing", "file", "{ path_end .php }"] {
+            assert!(
+                matches!(&read(condition)[..], [RouteMatcher::Unsupported { .. }]),
+                "{condition}"
+            );
+        }
+        assert!(matches!(&read("api or { path_beg /api }")[..],
+            [RouteMatcher::Or { matchers }] if matchers.len() == 2));
     }
 
     #[test]

@@ -16,6 +16,9 @@ listeners {
         address "0.0.0.0:443"
         protocol "https"
         tls {
+            // NOTE: The source names no certificate and key for listener websecure. Put them at these paths, or use an acme block to have them issued
+            cert-file "/etc/zentinel/tls/websecure.crt"
+            key-file "/etc/zentinel/tls/websecure.key"
         }
     }
 }
@@ -31,8 +34,8 @@ routes {
     }
     route "api-router" {
         matches {
-            host "api.example.com"
             path-prefix "/api"
+            host "api.example.com"
         }
         upstream "api-service"
         filters "rate-limit-ratelimit" "api-auth-auth" "security-headers"
@@ -62,8 +65,8 @@ upstreams {
                 path "/health"
                 expected-status 200
             }
-            interval-ms 10000
-            timeout-ms 3000
+            interval-secs 10
+            timeout-secs 3
             healthy-threshold 2
             unhealthy-threshold 3
         }
@@ -76,56 +79,70 @@ upstreams {
 }
 
 filters {
+    filter "admin-auth-auth" {
+        type "agent"
+        agent "admin-auth-auth"
+        failure-mode "closed"
+    }
+    filter "api-auth-auth" {
+        type "agent"
+        agent "api-auth-auth"
+        failure-mode "closed"
+    }
     filter "compress" {
-        type "compression"
+        type "compress"
         algorithms "gzip" "br"
         min-size 1024
     }
+    filter "ip-whitelist-waf" {
+        type "agent"
+        agent "ip-whitelist-waf"
+        failure-mode "closed"
+    }
+    filter "rate-limit-ratelimit" {
+        type "agent"
+        agent "rate-limit-ratelimit"
+        failure-mode "open"
+    }
     filter "security-headers" {
         type "headers"
-        response {
-            set "X-Custom-Header" "zentinel-converted"
-            set "Strict-Transport-Security" "max-age=31536000; includeSubDomains; preload"
-            set "X-Frame-Options" "DENY"
-            set "X-Content-Type-Options" "nosniff"
-            set "X-XSS-Protection" "1; mode=block"
-            set "Content-Security-Policy" "default-src 'self'"
-            set "Referrer-Policy" "strict-origin-when-cross-origin"
+        phase "response"
+        set {
+            "X-Custom-Header" "zentinel-converted"
+            "Strict-Transport-Security" "max-age=31536000; includeSubDomains; preload"
+            "X-Frame-Options" "DENY"
+            "X-Content-Type-Options" "nosniff"
+            "X-XSS-Protection" "1; mode=block"
+            "Content-Security-Policy" "default-src 'self'"
+            "Referrer-Policy" "strict-origin-when-cross-origin"
         }
     }
 }
 
 agents {
+    // NOTE: Configure agent admin-auth-auth itself with the realm Admin Area
     agent "admin-auth-auth" {
         type "auth"
         unix-socket path="/run/zentinel/admin-auth-auth.sock"
         timeout-ms 100
-        failure-mode "closed"
-        realm "Admin Area"
     }
     agent "api-auth-auth" {
         type "auth"
         unix-socket path="/run/zentinel/api-auth-auth.sock"
         timeout-ms 100
-        failure-mode "closed"
     }
+    // NOTE: Configure agent ip-whitelist-waf itself with the rule IpWhitelist 10.0.0.0/8 (Allow)
+    // NOTE: Configure agent ip-whitelist-waf itself with the rule IpWhitelist 192.168.1.0/24 (Allow)
+    // NOTE: Configure agent ip-whitelist-waf itself with the rule IpWhitelist 172.16.0.0/12 (Allow)
     agent "ip-whitelist-waf" {
         type "waf"
         unix-socket path="/run/zentinel/ip-whitelist-waf.sock"
         timeout-ms 50
-        failure-mode "closed"
     }
+    // NOTE: Configure agent rate-limit-ratelimit itself with the limit rate-limit: 100 requests per 1000 ms, burst 50
     agent "rate-limit-ratelimit" {
         type "rate-limit"
         unix-socket path="/run/zentinel/rate-limit-ratelimit.sock"
         timeout-ms 50
-        failure-mode "open"
-        limits {
-            rate-limit {
-                rate 100
-                period-ms 1000
-                burst 50
-            }
-        }
     }
 }

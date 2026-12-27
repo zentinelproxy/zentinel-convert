@@ -70,9 +70,10 @@ pub fn convert_string(content: &str, path: &Path, options: ConvertOptions) -> Re
 
     // Generate KDL output
     let emitter = emitter::KdlEmitter::new(options.emitter_options);
-    let kdl_output = emitter
-        .emit(&output.config)
-        .map_err(|e| ConvertError::Emission(e.to_string()))?;
+    let (kdl_output, warnings) = emitter
+        .emit_with_warnings(&output.config)
+        .map_err(ConvertError::Emission)?;
+    output.diagnostics.warnings.extend(warnings);
 
     Ok(ConversionResult {
         source_format: parser.format(),

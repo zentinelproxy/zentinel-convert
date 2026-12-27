@@ -163,6 +163,8 @@ fn process_http_connection_manager(
     config: &mut ZentinelConfig,
     diagnostics: &mut Diagnostics,
 ) {
+    let (first_route, first_agent) = (config.routes.len(), config.agents.len());
+
     // Process route configuration
     if let Some(route_config) = &hcm.route_config {
         process_route_configuration(route_config, config, diagnostics);
@@ -170,6 +172,15 @@ fn process_http_connection_manager(
 
     // Process HTTP filters for agents
     process_http_filters(&hcm.http_filters, config, diagnostics);
+
+    // HTTP filters work on every route of the connection manager
+    let routes: Vec<String> = config.routes[first_route..]
+        .iter()
+        .map(|route| route.name.clone())
+        .collect();
+    for agent in &mut config.agents[first_agent..] {
+        agent.routes = routes.clone();
+    }
 }
 
 /// Process route configuration
@@ -191,17 +202,21 @@ fn process_virtual_host(
 ) {
     let vhost_name = vhost.name.clone().unwrap_or_else(|| "default".to_string());
 
+    let mut middleware: Vec<crate::ir::MiddlewareRef> = Vec::new();
+
     // Extract headers filter if present
     if !vhost.request_headers_to_add.is_empty() || !vhost.response_headers_to_add.is_empty() ||
        !vhost.request_headers_to_remove.is_empty() || !vhost.response_headers_to_remove.is_empty() {
         let filter_name = format!("headers-{}", vhost_name);
         let filter = create_headers_filter(vhost);
+        middleware.push(filter_name.as_str().into());
         config.filters.insert(filter_name, filter);
     }
 
     // Process routes
     for (idx, route) in vhost.routes.iter().enumerate() {
-        if let Some(ir_route) = map_route(route, vhost, idx) {
+        if let Some(mut ir_route) = map_route(route, vhost, idx) {
+            ir_route.middleware = middleware.clone();
             config.routes.push(ir_route);
         }
     }
@@ -287,32 +302,64 @@ fn map_route(route: &EnvoyRoute, vhost: &VirtualHost, idx: usize) -> Option<Rout
                 match_type: PathMatchType::Regex,
             }));
         }
+    } else {
+        matchers.push(RouteMatcher::Unsupported {
+            description: "a path match other than prefix, path and safe_regex".to_string(),
+        });
     }
 
     // Header matchers
     for header_match in &route_match.headers {
         if let Some(name) = &header_match.name {
-            let pattern = header_match.exact_match.clone()
-                .or_else(|| header_match.prefix_match.clone())
-                .or_else(|| header_match.suffix_match.clone())
-                .or_else(|| header_match.safe_regex_match.as_ref().and_then(|r| r.regex.clone()))
-                .unwrap_or_default();
-
-            matchers.push(RouteMatcher::Header(crate::ir::HeaderMatch {
-                name: name.clone(),
-                pattern,
-                ..Default::default()
-            }));
+            let inverted = header_match.invert_match.unwrap_or(false);
+            let pattern = match (&header_match.exact_match, header_match.present_match) {
+                (Some(value), _) if !inverted => Some(value.clone()),
+                (None, Some(true)) if !inverted => Some(String::new()),
+                _ => None,
+            };
+            matchers.push(match pattern {
+                Some(pattern) => RouteMatcher::Header(crate::ir::HeaderMatch {
+                    name: name.clone(),
+                    pattern,
+                    ..Default::default()
+                }),
+                None => RouteMatcher::Unsupported {
+                    description: format!("the match on header {name}"),
+                },
+            });
         }
+    }
+
+    for query in &route_match.query_parameters {
+        matchers.push(RouteMatcher::Unsupported {
+            description: format!(
+                "the match on query parameter {}",
+                query.name.as_deref().unwrap_or("?")
+            ),
+        });
     }
 
     // Determine action
     let action = if let Some(route_action) = &route.route {
         map_route_action(route_action)
     } else if let Some(redirect) = &route.redirect {
-        let url = redirect.host_redirect.clone()
-            .or_else(|| redirect.path_redirect.clone())
+        let scheme = match redirect.https_redirect {
+            Some(true) => "https",
+            _ => redirect.scheme_redirect.as_deref().unwrap_or("$scheme"),
+        };
+        let host = redirect.host_redirect.as_deref().unwrap_or("$host");
+        let port = redirect
+            .port_redirect
+            .map(|port| format!(":{port}"))
             .unwrap_or_default();
+        let new_path = redirect
+            .path_redirect
+            .as_ref()
+            .or(redirect.prefix_rewrite.as_ref());
+        let url = format!(
+            "{scheme}://{host}{port}{}",
+            new_path.map_or("", |path| path.as_str())
+        );
 
         let status_code = match redirect.response_code.as_deref() {
             Some("MOVED_PERMANENTLY") => 301,
@@ -326,7 +373,7 @@ fn map_route(route: &EnvoyRoute, vhost: &VirtualHost, idx: usize) -> Option<Rout
         IrRouteAction::Redirect {
             url,
             status_code,
-            preserve_path: redirect.strip_query.map(|s| !s).unwrap_or(true),
+            preserve_path: redirect.path_redirect.is_none(),
         }
     } else if let Some(direct) = &route.direct_response {
         IrRouteAction::FixedResponse {

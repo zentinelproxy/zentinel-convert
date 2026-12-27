@@ -850,8 +850,6 @@ fn map_router(
 
 /// Parse Traefik rule syntax into route matchers
 fn parse_traefik_rule(rule: &str, diagnostics: &mut Diagnostics) -> Vec<RouteMatcher> {
-    let mut matchers = Vec::new();
-
     // Traefik rule format examples:
     // Host(`example.com`)
     // Host(`example.com`) && PathPrefix(`/api`)
@@ -861,107 +859,104 @@ fn parse_traefik_rule(rule: &str, diagnostics: &mut Diagnostics) -> Vec<RouteMat
     // Headers(`X-Custom`, `value`)
     // Method(`GET`, `POST`)
 
-    let rule = rule.trim();
+    let alternatives: Vec<RouteMatcher> = split_rule(rule, "||")
+        .iter()
+        .map(|alternative| RouteMatcher::And {
+            matchers: split_rule(alternative, "&&")
+                .iter()
+                .map(|part| parse_rule_part(part.trim(), diagnostics))
+                .collect(),
+        })
+        .collect();
 
-    // Split by && and || (simplified - doesn't handle complex nesting)
-    for part in rule.split("&&").flat_map(|s| s.split("||")) {
-        let part = part.trim();
+    match <[RouteMatcher; 1]>::try_from(alternatives) {
+        Ok([RouteMatcher::And { matchers }]) => matchers,
+        Ok(other) => other.into(),
+        // Hosts are the common case, and one route can hold several.
+        Err(alternatives) => vec![RouteMatcher::Or {
+            matchers: alternatives
+                .into_iter()
+                .map(|alternative| match alternative {
+                    RouteMatcher::And { mut matchers } if matchers.len() == 1 => matchers.remove(0),
+                    other => other,
+                })
+                .collect(),
+        }],
+    }
+}
 
-        if part.starts_with("Host(") || part.starts_with("Host`") {
-            if let Some(hosts) = extract_function_args(part, "Host") {
-                matchers.push(RouteMatcher::Host(HostMatch {
-                    patterns: hosts,
-                    exact: false,
-                }));
+/// Split a rule at an operator that is not inside backticks or parentheses
+fn split_rule<'a>(rule: &'a str, operator: &str) -> Vec<&'a str> {
+    let mut parts = Vec::new();
+    let (mut start, mut depth, mut quoted) = (0, 0i32, false);
+    for (at, c) in rule.char_indices() {
+        match c {
+            '`' | '"' => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted => depth -= 1,
+            _ if !quoted && depth == 0 && at >= start && rule[at..].starts_with(operator) => {
+                parts.push(&rule[start..at]);
+                start = at + operator.len();
             }
-        } else if part.starts_with("HostRegexp(") {
-            if let Some(patterns) = extract_function_args(part, "HostRegexp") {
-                matchers.push(RouteMatcher::Host(HostMatch {
-                    patterns,
-                    exact: false, // regex pattern
-                }));
-            }
-        } else if part.starts_with("PathPrefix(") || part.starts_with("PathPrefix`") {
-            if let Some(prefixes) = extract_function_args(part, "PathPrefix") {
-                for prefix in prefixes {
-                    matchers.push(RouteMatcher::Path(PathMatch {
-                        pattern: prefix,
-                        match_type: PathMatchType::Prefix,
-                    }));
-                }
-            }
-        } else if part.starts_with("Path(") || part.starts_with("Path`") {
-            if let Some(paths) = extract_function_args(part, "Path") {
-                for path in paths {
-                    matchers.push(RouteMatcher::Path(PathMatch {
-                        pattern: path,
-                        match_type: PathMatchType::Exact,
-                    }));
-                }
-            }
-        } else if part.starts_with("PathRegexp(") {
-            if let Some(patterns) = extract_function_args(part, "PathRegexp") {
-                for pattern in patterns {
-                    matchers.push(RouteMatcher::Path(PathMatch {
-                        pattern,
-                        match_type: PathMatchType::Regex,
-                    }));
-                }
-            }
-        } else if part.starts_with("Method(") {
-            if let Some(methods) = extract_function_args(part, "Method") {
-                let http_methods: Vec<_> = methods
-                    .iter()
-                    .filter_map(|m| parse_http_method(m))
-                    .collect();
-                if !http_methods.is_empty() {
-                    matchers.push(RouteMatcher::Method {
-                        methods: http_methods,
-                    });
-                }
-            }
-        } else if part.starts_with("Headers(") {
-            if let Some(args) = extract_function_args(part, "Headers") {
-                if args.len() >= 2 {
-                    matchers.push(RouteMatcher::Header(HeaderMatch {
-                        name: args[0].clone(),
-                        pattern: args[1].clone(),
-                        regex: false,
-                    }));
-                }
-            }
-        } else if part.starts_with("HeadersRegexp(") {
-            if let Some(args) = extract_function_args(part, "HeadersRegexp") {
-                if args.len() >= 2 {
-                    matchers.push(RouteMatcher::Header(HeaderMatch {
-                        name: args[0].clone(),
-                        pattern: args[1].clone(),
-                        regex: true,
-                    }));
-                }
-            }
-        } else if part.starts_with("Query(") {
-            add_warning(
-                diagnostics,
-                &format!("Query matcher not directly supported: {}", part),
-                None,
-            );
-        } else if part.starts_with("ClientIP(") {
-            add_info(
-                diagnostics,
-                "ClientIP matcher detected - consider using WAF agent for IP filtering",
-                None,
-            );
-        } else if !part.is_empty() {
-            add_warning(
-                diagnostics,
-                &format!("Unrecognized rule component: {}", part),
-                None,
-            );
+            _ => {}
         }
     }
+    parts.push(&rule[start..]);
+    parts
+}
 
-    matchers
+/// Parse one function of a rule, such as ``Host(`example.com`)``
+fn parse_rule_part(part: &str, diagnostics: &mut Diagnostics) -> RouteMatcher {
+    let unsupported = || RouteMatcher::Unsupported {
+        description: part.to_string(),
+    };
+    let name = part.split(['(', '`']).next().unwrap_or_default().trim();
+    let args = extract_function_args(part, name).unwrap_or_default();
+    if args.is_empty() || name.starts_with('!') {
+        add_warning(
+            diagnostics,
+            &format!("Unrecognized rule component: {part}"),
+            None,
+        );
+        return unsupported();
+    }
+
+    let paths = |match_type| RouteMatcher::Or {
+        matchers: args
+            .iter()
+            .map(|pattern| {
+                RouteMatcher::Path(PathMatch {
+                    pattern: pattern.clone(),
+                    match_type,
+                })
+            })
+            .collect(),
+    };
+    match (name, args.as_slice()) {
+        ("Host", _) => RouteMatcher::Host(HostMatch {
+            patterns: args,
+            exact: false,
+        }),
+        ("PathPrefix", _) => paths(PathMatchType::Prefix),
+        ("Path", _) => paths(PathMatchType::Exact),
+        ("PathRegexp", _) => paths(PathMatchType::Regex),
+        ("Method", _) => {
+            let methods: Option<Vec<_>> = args.iter().map(|m| parse_http_method(m)).collect();
+            methods.map_or_else(unsupported, |methods| RouteMatcher::Method { methods })
+        }
+        ("Header" | "Headers" | "HeaderRegexp" | "HeadersRegexp", [name_arg, value]) => {
+            RouteMatcher::Header(HeaderMatch {
+                name: name_arg.clone(),
+                pattern: value.clone(),
+                regex: name.ends_with("Regexp"),
+            })
+        }
+        ("ClientIP", _) => RouteMatcher::SourceIp(crate::ir::IpMatch {
+            cidrs: args,
+            allow: true,
+        }),
+        _ => unsupported(),
+    }
 }
 
 /// Parse HTTP method string

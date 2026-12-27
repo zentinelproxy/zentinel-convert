@@ -6,7 +6,6 @@ schema-version "1.0"
 
 system {
     worker-threads 4
-    max-connections 4096
 }
 
 listeners {
@@ -15,6 +14,7 @@ listeners {
         protocol "https"
         tls {
             cert-file "/etc/ssl/certs/server.pem"
+            key-file "/etc/ssl/certs/server.pem"
         }
     }
     listener "http_front_80" {
@@ -30,6 +30,9 @@ listeners {
 routes {
     route "http_front_default" {
         priority "low"
+        matches {
+            path-prefix "/"
+        }
         upstream "web_servers"
     }
     route "http_front_route_0" {
@@ -50,7 +53,7 @@ upstreams {
     upstream "api_servers" {
         target "10.0.0.1:8080" weight=5
         target "10.0.0.2:8080" weight=3
-        target "10.0.0.3:8080" backup=#true
+        // NOTE: Backup target 10.0.0.3:8080 of upstream api_servers is left out: Zentinel would send it traffic all the time
         load-balancing "least_connections"
     }
     upstream "static_servers" {
