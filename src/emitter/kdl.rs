@@ -11,6 +11,8 @@
 //! - A route that refuses requests under such a condition is kept without it,
 //!   and so refuses more. It comes before every other route, because without
 //!   the condition a more specific one could take its requests.
+//! - A route behind an access rule that nothing here enforces refuses every
+//!   request. What it would serve is written next to it as a comment.
 
 use super::translate::{
     alternatives, listen_address, path_change, redirect, redirects_to_itself, seconds,
@@ -676,17 +678,38 @@ fn emit_routes<'a>(
         .iter()
         .any(|l| l.tls.is_some() || matches!(l.protocol, Protocol::Https | Protocol::H2));
 
+    let paths: Vec<String> = sorted
+        .iter()
+        .flat_map(|route| alternatives(&route.matchers))
+        .flat_map(|on| on.paths)
+        .map(|(_, path)| path)
+        .collect();
+
     out.top_block("routes", |out| {
         let mut names = Names::default();
         for route in sorted {
             for conditions in alternatives(&route.matchers) {
                 let name = names.unique(&route.name);
-                emit_route(out, route, &name, conditions, upstreams, filters, has_tls);
+                let siblings = emit_route(
+                    out, route, &name, conditions, upstreams, filters, has_tls, &paths,
+                );
+                if let Some((priority, on)) = siblings {
+                    let name = names.unique(&format!("{name}-siblings"));
+                    out.block(format!("route {}", quote(&name)), |out| {
+                        emit_priority(out, priority);
+                        out.block("matches", |out| emit_conditions(out, &on));
+                        out.node("builtin-handler", ["not-found"]);
+                    });
+                }
             }
         }
     });
 }
 
+/// Write a route. A prefix of the source also matches names that continue it,
+/// `/admin` matches `/admin.php`, but in Zentinel it ends at a slash. For a
+/// route that refuses, this returns what is still to be refused.
+#[allow(clippy::too_many_arguments)]
 fn emit_route<'a>(
     out: &mut Output,
     route: &'a Route,
@@ -695,7 +718,8 @@ fn emit_route<'a>(
     upstreams: &Upstreams,
     filters: &mut Filters<'a>,
     has_tls: bool,
-) {
+    paths: &[String],
+) -> Option<(Option<i32>, Conditions)> {
     let refuses = matches!(route.action, RouteAction::FixedResponse { status_code, .. } if status_code >= 400);
 
     // See the module documentation for these two cases.
@@ -711,7 +735,7 @@ fn emit_route<'a>(
             out.note(name, format!(
                 "Route {name} is left out: a Zentinel route cannot check its condition: {what}. Its requests go to the other routes"
             ));
-            return;
+            return None;
         }
     }
     if !on.dropped_hosts.is_empty() {
@@ -740,7 +764,7 @@ fn emit_route<'a>(
             for note in notes {
                 out.note(name, note);
             }
-            return;
+            return None;
         }
     };
 
@@ -751,6 +775,59 @@ fn emit_route<'a>(
     }
     for note in notes {
         out.note(name, note);
+    }
+
+    let guarded = filters.agents.iter().any(|(_, agent, _)| {
+        agent.agent_type == AgentType::Auth && agent.routes.contains(&route.name)
+    });
+    let missing: Vec<_> = route
+        .metadata
+        .access_rules
+        .iter()
+        .filter(|rule| !(rule.auth && guarded))
+        .map(|rule| rule.rule.as_str())
+        .collect();
+    let serves = match &destination {
+        Destination::Upstream { name, .. } => Some(format!("upstream {}", quote(name))),
+        Destination::Static {
+            root,
+            index,
+            listing,
+        } => {
+            let index = index.as_ref().map(|i| format!("index {}; ", quote(i)));
+            Some(format!(
+                "static-files {{ root {}; {}directory-listing #{listing} }}",
+                quote(root),
+                index.unwrap_or_default()
+            ))
+        }
+        _ => None,
+    };
+    let closed = serves.filter(|_| !missing.is_empty());
+    if closed.is_some() {
+        out.note(name, format!(
+            "Route {name} is closed and answers 404: the source protects it with a rule that Zentinel cannot apply: {}. Once an agent or a firewall does, replace its builtin-handler line with the comment below it",
+            missing.join("; ")
+        ));
+    }
+
+    let mut siblings = None;
+    if let (true, [(kind @ PathMatchType::Prefix, prefix)]) =
+        (refuses || closed.is_some(), &mut on.paths[..])
+    {
+        if !prefix.ends_with('/') {
+            let start = format!("^{}", regex::escape(prefix));
+            let longer = paths
+                .iter()
+                .any(|p| p != prefix && p.starts_with(prefix.as_str()));
+            if longer || own_filter.is_some() {
+                // A regex would win over the longer paths, and a rewrite of
+                // the prefix needs one.
+                siblings = Some(format!("{start}[^/]"));
+            } else {
+                (*kind, *prefix) = (PathMatchType::Regex, start);
+            }
+        }
     }
 
     let mut route_filters = Vec::new();
@@ -782,26 +859,25 @@ fn emit_route<'a>(
     filters.used.extend(route_filters.iter().cloned());
 
     out.block(format!("route {}", quote(name)), |out| {
-        if let Some(priority) = priority {
-            let priority = match priority {
-                p if p >= CRITICAL => "critical",
-                p if p >= 50 => "high",
-                p if p >= 0 => "normal",
-                _ => "low",
-            };
-            out.node("priority", [priority]);
-        }
+        emit_priority(out, priority);
         out.block("matches", |out| emit_conditions(out, &on));
 
+        if let Some(serves) = &closed {
+            out.node("builtin-handler", ["not-found"]);
+            out.comment(serves);
+        }
         match &destination {
             Destination::Upstream { name, timeout_ms } => {
-                out.node("upstream", [name]);
+                if closed.is_none() {
+                    out.node("upstream", [name]);
+                }
                 if let Some(timeout) = timeout_ms {
                     out.block("policies", |out| {
                         out.line(format!("timeout-secs {}", seconds(*timeout)));
                     });
                 }
             }
+            Destination::Static { .. } if closed.is_some() => {}
             Destination::Static {
                 root,
                 index,
@@ -820,6 +896,23 @@ fn emit_route<'a>(
             out.node("filters", &route_filters);
         }
     });
+
+    siblings.map(|path| {
+        on.paths = vec![(PathMatchType::Regex, path)];
+        (priority, on)
+    })
+}
+
+fn emit_priority(out: &mut Output, priority: Option<i32>) {
+    if let Some(priority) = priority {
+        let priority = match priority {
+            p if p >= CRITICAL => "critical",
+            p if p >= 50 => "high",
+            p if p >= 0 => "normal",
+            _ => "low",
+        };
+        out.node("priority", [priority]);
+    }
 }
 
 fn emit_conditions(out: &mut Output, on: &Conditions) {
@@ -1128,7 +1221,7 @@ fn emit_agents(out: &mut Output, filters: &Filters) {
             }
             if !filters.used.contains(filter) {
                 out.note(name, format!(
-                    "No route uses agent {name}, so it is never called and what it protects is open. Add the filter {filter} to those routes"
+                    "No route uses agent {name}, so it is never called. Add the filter {filter} to the routes it is for"
                 ));
             }
             // What the source asks of the agent is for the agent's own

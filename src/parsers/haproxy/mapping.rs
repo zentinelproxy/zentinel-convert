@@ -3,13 +3,12 @@
 use super::{HAProxyConfig, Section, SectionType};
 use crate::ir::*;
 use crate::parsers::{ParseContext, ParseError, ParseOutput};
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 
 /// Convert HAProxy config AST to Zentinel IR
 pub fn map_haproxy_to_ir(config: HAProxyConfig, _ctx: &ParseContext) -> Result<ParseOutput, ParseError> {
     let mut zentinel_config = ZentinelConfig::default();
     let mut diagnostics = Diagnostics::default();
-    let mut acls: HashMap<String, AclDefinition> = HashMap::new();
 
     // Process global section
     if let Some(global) = &config.global {
@@ -18,15 +17,6 @@ pub fn map_haproxy_to_ir(config: HAProxyConfig, _ctx: &ParseContext) -> Result<P
 
     // Process defaults section
     let defaults = config.defaults.as_ref();
-
-    for section in defaults
-        .into_iter()
-        .chain(&config.frontends)
-        .chain(&config.backends)
-        .chain(&config.listens)
-    {
-        report_access_rules(section, &mut diagnostics);
-    }
 
     // Process backends first to have upstreams ready
     for backend in &config.backends {
@@ -38,17 +28,33 @@ pub fn map_haproxy_to_ir(config: HAProxyConfig, _ctx: &ParseContext) -> Result<P
 
     // Process frontends
     for frontend in &config.frontends {
-        // Collect ACLs defined in this frontend
-        collect_acls(frontend, &mut acls);
+        let acls = acls_of(frontend, defaults);
 
         // Create listeners and routes
+        let first = zentinel_config.routes.len();
         process_frontend(frontend, defaults, &acls, &mut zentinel_config, &mut diagnostics)?;
+        let routes = first..zentinel_config.routes.len();
+        apply_access_rules(frontend, defaults, routes, &mut zentinel_config, &mut diagnostics);
     }
 
     // Process listen sections (combined frontend + backend)
     for listen in &config.listens {
-        collect_acls(listen, &mut acls);
+        let acls = acls_of(listen, defaults);
+        let first = zentinel_config.routes.len();
         process_listen(listen, defaults, &acls, &mut zentinel_config, &mut diagnostics)?;
+        let routes = first..zentinel_config.routes.len();
+        apply_access_rules(listen, defaults, routes, &mut zentinel_config, &mut diagnostics);
+    }
+
+    // The rules of a backend are for every route that leads to it
+    for backend in &config.backends {
+        let routes: Vec<_> = (0..zentinel_config.routes.len())
+            .filter(|at| {
+                matches!(&zentinel_config.routes[*at].action, RouteAction::Forward { upstream, .. }
+                    if Some(upstream) == backend.name.as_ref())
+            })
+            .collect();
+        apply_access_rules(backend, None, routes, &mut zentinel_config, &mut diagnostics);
     }
 
     Ok(ParseOutput {
@@ -63,6 +69,9 @@ struct AclDefinition {
     name: String,
     acl_type: String,
     patterns: Vec<String>,
+    ignore_case: bool,
+    /// Several definitions that are not one list of values
+    mixed: bool,
 }
 
 impl AclDefinition {
@@ -71,15 +80,53 @@ impl AclDefinition {
         let mut patterns = words.get(1..).unwrap_or_default();
         // Letter case: hosts never depend on it, and for the rest matching it
         // exactly only makes the condition narrower.
+        let mut ignore_case = false;
         while patterns.first().is_some_and(|w| w == "-i" || w == "--") {
+            ignore_case |= patterns[0] == "-i";
             patterns = &patterns[1..];
         }
         Self {
             name: name.to_string(),
             acl_type: words.first().cloned().unwrap_or_default(),
             patterns: patterns.to_vec(),
+            ignore_case,
+            mixed: false,
         }
     }
+
+    /// Add another definition of the same name; either may match
+    fn or(&mut self, other: Self) {
+        let flags = |acl: &Self| acl.patterns.first().is_none_or(|p| p.starts_with('-'));
+        if self.acl_type != other.acl_type || flags(self) || flags(&other) {
+            self.patterns = [
+                &self.patterns[..],
+                &["or".to_string(), other.acl_type],
+                &other.patterns[..],
+            ]
+            .concat();
+            self.mixed = true;
+        } else {
+            self.patterns.extend(other.patterns);
+        }
+        self.ignore_case |= other.ignore_case;
+    }
+
+    /// Whether it counts requests: a limit, not a rule about who may enter
+    fn is_rate(&self) -> bool {
+        !self.mixed
+            && ["_rate", "_cnt", "_cur", "gpc"]
+                .iter()
+                .any(|counter| self.acl_type.contains(counter))
+    }
+}
+
+/// The ACLs a section can use
+fn acls_of(section: &Section, defaults: Option<&Section>) -> HashMap<String, AclDefinition> {
+    let mut acls = HashMap::new();
+    for section in defaults.into_iter().chain([section]) {
+        collect_acls(section, &mut acls);
+    }
+    acls
 }
 
 /// Collect ACL definitions from a section
@@ -88,48 +135,125 @@ fn collect_acls(section: &Section, acls: &mut HashMap<String, AclDefinition>) {
         if directive.args.len() >= 2 {
             let name = directive.args[0].clone();
             let acl = AclDefinition::parse(&name, &directive.args[1..]);
-            acls.insert(name, acl);
+            match acls.entry(name) {
+                Entry::Occupied(mut known) => known.get_mut().or(acl),
+                Entry::Vacant(free) => {
+                    free.insert(acl);
+                }
+            }
         }
     }
 }
 
-/// Access rules are not converted, and what they protect is open without them
-fn report_access_rules(section: &Section, diagnostics: &mut Diagnostics) {
-    for directive in &section.directives {
-        // `tcp-request connection reject`, but `http-request deny`
-        let action = match directive.name.as_str() {
-            "http-request" => directive.first_arg(),
-            "tcp-request" => directive.args.iter().map(String::as_str).find(|a| *a == "reject"),
-            "block" => Some("deny"),
-            _ => None,
+/// Rules that refuse requests, for the given routes.
+///
+/// A rule about paths, hosts or methods becomes a route that refuses. Any other
+/// closes the routes, because without the rule they would be open.
+fn apply_access_rules(
+    section: &Section,
+    defaults: Option<&Section>,
+    routes: impl IntoIterator<Item = usize>,
+    config: &mut ZentinelConfig,
+    diagnostics: &mut Diagnostics,
+) {
+    let routes: Vec<usize> = routes.into_iter().collect();
+    if routes.is_empty() {
+        return;
+    }
+    let acls = acls_of(section, defaults);
+    let directives = defaults.into_iter().chain([section]).flat_map(|s| &s.directives);
+    for directive in directives {
+        let word = |at: usize| directive.arg(at).unwrap_or_default();
+        let auth = directive.name == "http-request" && word(0) == "auth";
+        let status = directive.args.iter().position(|a| a == "status");
+        let refuses = match directive.name.as_str() {
+            "http-request" => match word(0) {
+                "auth" | "deny" | "reject" | "silent-drop" | "tarpit" => true,
+                "return" => status
+                    .and_then(|at| word(at + 1).parse::<u16>().ok())
+                    .is_some_and(|status| status >= 400),
+                _ => false,
+            },
+            "tcp-request" => directive.has_arg("reject"),
+            "block" => true,
+            "bind" => directive.args.windows(2).any(|w| w == ["verify", "required"]),
+            _ => false,
         };
-        let (agent_type, confidence) = match action {
-            Some("auth") => (AgentType::Auth, Confidence::High),
-            Some("deny" | "reject" | "silent-drop" | "tarpit") => {
-                (AgentType::Waf, Confidence::Medium)
+        if !refuses {
+            continue;
+        }
+
+        let access = AccessRule {
+            rule: format!("{} {}", directive.name, directive.args_str()),
+            auth,
+        };
+        let condition = directive.args.iter().position(|a| a == "if" || a == "unless");
+        let alternatives = match condition {
+            Some(at) => split_condition(&directive.args[at + 1..], &acls),
+            None => vec![Vec::new()],
+        };
+        let unless = condition.is_some_and(|at| word(at) == "unless");
+
+        let mut limits_rate = true;
+        for atoms in &alternatives {
+            if atoms.iter().any(|atom| atom.rate) {
+                continue;
             }
-            _ => continue,
+            limits_rate = false;
+            let known: Vec<_> = atoms.iter().filter_map(Atom::at_least).collect();
+            if unless || known.is_empty() {
+                for at in &routes {
+                    config.routes[*at].protect(&access);
+                }
+                continue;
+            }
+            let mut matchers = known;
+            if matchers.len() < atoms.len() {
+                matchers.push(RouteMatcher::Unsupported {
+                    description: access.rule.clone(),
+                });
+            }
+            let mut guard = Route {
+                name: format!("refuse-{}", directive.location.line),
+                priority: Some(100),
+                matchers,
+                action: RouteAction::FixedResponse {
+                    status_code: if auth { 401 } else { 403 },
+                    body: None,
+                    headers: Vec::new(),
+                },
+                source: Some(directive.location.clone()),
+                ..Default::default()
+            };
+            guard.metadata.description = Some(match auth {
+                true => format!("{}: remove this route once an agent checks that", access.rule),
+                false => access.rule.clone(),
+            });
+            config.routes.push(guard);
+        }
+
+        let reason = format!("{} detected", access.rule);
+        let (agent_type, confidence) = match (limits_rate, auth) {
+            (true, _) => (AgentType::RateLimit, Confidence::Medium),
+            (_, true) => (AgentType::Auth, Confidence::High),
+            _ => (AgentType::Waf, Confidence::Medium),
         };
-        let rule = format!("{} {}", directive.name, directive.args_str());
         diagnostics.agent_suggestions.push(AgentSuggestion {
             agent_type,
             confidence,
-            reason: format!("{rule} detected"),
+            reason,
             source_locations: vec![directive.location.clone()],
             ..Default::default()
         });
-        diagnostics.warnings.push(ConversionWarning {
-            severity: Severity::Error,
-            source_location: Some(directive.location.clone()),
-            source_directive: rule,
-            message: format!(
-                "Access rules are not converted: what this one protects in {} {} is open",
-                section.section_type,
-                section.name.as_deref().unwrap_or_default()
-            )
-            .replace("  ", " "),
-            suggestion: Some("Restrict it with an agent or in front of Zentinel".to_string()),
-        });
+        if limits_rate {
+            diagnostics.warnings.push(ConversionWarning {
+                severity: Severity::Warning,
+                source_location: Some(directive.location.clone()),
+                source_directive: access.rule,
+                message: "This limit is not converted: requests are not limited".to_string(),
+                suggestion: Some("Add a rate limit agent".to_string()),
+            });
+        }
     }
 }
 
@@ -523,10 +647,58 @@ fn create_route_from_use_backend(
     route
 }
 
+/// One ACL in a condition
+struct Atom {
+    matcher: RouteMatcher,
+    /// It counts requests
+    rate: bool,
+    ignore_case: bool,
+}
+
+impl Atom {
+    /// A condition that matches at least the requests this one does, for rules
+    /// that refuse. `None` when Zentinel cannot tell.
+    fn at_least(&self) -> Option<RouteMatcher> {
+        widen(&self.matcher, self.ignore_case)
+    }
+}
+
+/// See [`Atom::at_least`]. Zentinel takes a header value as a whole.
+fn widen(matcher: &RouteMatcher, ignore_case: bool) -> Option<RouteMatcher> {
+    match matcher {
+        RouteMatcher::Path(path) => {
+            Some(RouteMatcher::Path(path.at_least(ignore_case)))
+        }
+        RouteMatcher::Host(_) | RouteMatcher::Method { .. } => Some(matcher.clone()),
+        RouteMatcher::Or { matchers } => {
+            let matchers: Option<Vec<_>> = matchers.iter().map(|m| widen(m, ignore_case)).collect();
+            matchers.map(|matchers| RouteMatcher::Or { matchers })
+        }
+        _ => None,
+    }
+}
+
 /// Convert the condition after `if`: ACLs that must all hold, or, separated by
 /// `or`, alternatives
 fn parse_condition(words: &[String], acls: &HashMap<String, AclDefinition>) -> Vec<RouteMatcher> {
-    let mut alternatives: Vec<Vec<RouteMatcher>> = vec![Vec::new()];
+    let mut alternatives: Vec<Vec<RouteMatcher>> = split_condition(words, acls)
+        .into_iter()
+        .map(|atoms| atoms.into_iter().map(|atom| atom.matcher).collect())
+        .collect();
+    if alternatives.len() == 1 {
+        return alternatives.remove(0);
+    }
+    vec![RouteMatcher::Or {
+        matchers: alternatives
+            .into_iter()
+            .map(|matchers| RouteMatcher::And { matchers })
+            .collect(),
+    }]
+}
+
+/// Read a condition as alternatives of ACLs that must all hold
+fn split_condition(words: &[String], acls: &HashMap<String, AclDefinition>) -> Vec<Vec<Atom>> {
+    let mut alternatives: Vec<Vec<Atom>> = vec![Vec::new()];
     let mut words = words.iter();
     let mut negated = false;
     while let Some(word) = words.next() {
@@ -539,35 +711,31 @@ fn parse_condition(words: &[String], acls: &HashMap<String, AclDefinition>) -> V
         if name.is_empty() {
             continue;
         }
-        let matcher = if name == "{" {
-            let inline: Vec<String> = words.by_ref().take_while(|w| *w != "}").cloned().collect();
-            acl_to_matcher(&AclDefinition::parse("{ }", &inline))
+        let inline;
+        let acl = if name == "{" {
+            let words: Vec<String> = words.by_ref().take_while(|w| *w != "}").cloned().collect();
+            inline = AclDefinition::parse("{ }", &words);
+            Some(&inline)
         } else {
-            match acls.get(name) {
-                Some(acl) => acl_to_matcher(acl),
-                None => RouteMatcher::Unsupported {
-                    description: format!("ACL {name}"),
-                },
-            }
+            acls.get(name)
         };
-        alternatives.last_mut().unwrap().push(if negated {
-            RouteMatcher::Unsupported {
+        let matcher = match acl {
+            _ if negated => RouteMatcher::Unsupported {
                 description: format!("not ACL {name}"),
-            }
-        } else {
-            matcher
+            },
+            Some(acl) => acl_to_matcher(acl),
+            None => RouteMatcher::Unsupported {
+                description: format!("ACL {name}"),
+            },
+        };
+        alternatives.last_mut().unwrap().push(Atom {
+            matcher,
+            rate: acl.is_some_and(AclDefinition::is_rate),
+            ignore_case: acl.is_some_and(|acl| acl.ignore_case),
         });
         negated = false;
     }
-    if alternatives.len() == 1 {
-        return alternatives.remove(0);
-    }
-    vec![RouteMatcher::Or {
-        matchers: alternatives
-            .into_iter()
-            .map(|matchers| RouteMatcher::And { matchers })
-            .collect(),
-    }]
+    alternatives
 }
 
 /// Convert an ACL definition to a route matcher
@@ -576,7 +744,7 @@ fn acl_to_matcher(acl: &AclDefinition) -> RouteMatcher {
         description: format!("ACL {}: {} {}", acl.name, acl.acl_type, acl.patterns.join(" ")),
     };
     // Any other flag changes what the values mean.
-    if acl.patterns.is_empty() || acl.patterns[0].starts_with('-') {
+    if acl.mixed || acl.patterns.is_empty() || acl.patterns[0].starts_with('-') {
         return unsupported();
     }
 
@@ -693,29 +861,6 @@ mod tests {
         assert_eq!(parse_haproxy_time(Some("5s")), Some(5000));
         assert_eq!(parse_haproxy_time(Some("1m")), Some(60000));
         assert_eq!(parse_haproxy_time(Some("5000")), Some(5000));
-    }
-
-    #[test]
-    fn ignored_access_rules_are_reported() {
-        let rule = |name: &str, args: &str| {
-            crate::parsers::haproxy::Directive::new(name, 1, "haproxy.cfg".into())
-                .with_args(args.split_whitespace().map(String::from).collect())
-        };
-        let section = Section {
-            section_type: SectionType::Backend,
-            name: Some("app".to_string()),
-            directives: vec![
-                rule("http-request", "deny if bad"),
-                rule("http-request", "auth realm x unless known"),
-                rule("tcp-request", "connection reject if bad"),
-                rule("http-request", "set-header X-A deny"),
-            ],
-            location: SourceLocation::new("haproxy.cfg".into(), 1),
-        };
-        let mut diagnostics = Diagnostics::default();
-        report_access_rules(&section, &mut diagnostics);
-        assert_eq!(diagnostics.warnings.len(), 3);
-        assert_eq!(diagnostics.agent_suggestions.len(), 3);
     }
 
     #[test]

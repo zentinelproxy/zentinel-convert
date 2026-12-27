@@ -5,6 +5,7 @@ use super::{
     Route as EnvoyRoute, RouteAction, RouteConfiguration, VirtualHost,
 };
 use crate::ir::{
+    AccessRule,
     Agent, AgentConfig, AgentDetection, AgentType, AuthAgentConfig, AuthType, AuthTypeConfig,
     BindAddress, Confidence, ConnectionPool, ConversionWarning, Diagnostics, Endpoint, Filter,
     FilterConfig, FilterType, HealthCheck, HealthCheckType, HeaderOperation, HeaderOperationType,
@@ -138,6 +139,7 @@ fn extract_routes_from_filter_chain(
     config: &mut ZentinelConfig,
     diagnostics: &mut Diagnostics,
 ) {
+    let first_route = config.routes.len();
     for filter in &filter_chain.filters {
         if let Some(typed_config) = &filter.typed_config {
             // Check if this is HTTP connection manager
@@ -153,6 +155,24 @@ fn extract_routes_from_filter_chain(
                     }
                 }
             }
+        }
+    }
+    let names = filter_chain.filters.iter().map(|f| f.name.as_deref());
+    protect_routes(names, &mut config.routes[first_route..]);
+}
+
+/// Note the filters that refuse requests and have no equivalent here
+fn protect_routes<'a>(filters: impl Iterator<Item = Option<&'a str>>, routes: &mut [Route]) {
+    for name in filters.flatten() {
+        let auth = ["oauth2", "basic_auth", "api_key_auth"]
+            .iter()
+            .any(|kind| name.contains(kind));
+        if auth || name.contains("rbac") {
+            let rule = AccessRule {
+                rule: format!("filter {name}"),
+                auth,
+            };
+            routes.iter_mut().for_each(|route| route.protect(&rule));
         }
     }
 }
@@ -172,6 +192,9 @@ fn process_http_connection_manager(
 
     // Process HTTP filters for agents
     process_http_filters(&hcm.http_filters, config, diagnostics);
+
+    let names = hcm.http_filters.iter().map(|f| f.name.as_deref());
+    protect_routes(names, &mut config.routes[first_route..]);
 
     // HTTP filters work on every route of the connection manager
     let routes: Vec<String> = config.routes[first_route..]

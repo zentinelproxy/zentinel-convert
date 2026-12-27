@@ -188,6 +188,8 @@ pub mod directives {
     pub const REDIR: &str = "redir";
     pub const REWRITE: &str = "rewrite";
     pub const BASICAUTH: &str = "basicauth";
+    /// Its name since Caddy 2.8
+    pub const BASIC_AUTH: &str = "basic_auth";
     pub const FORWARD_AUTH: &str = "forward_auth";
     pub const RATE_LIMIT: &str = "rate_limit";
     pub const LOG: &str = "log";
@@ -196,6 +198,7 @@ pub mod directives {
     pub const ROUTE: &str = "route";
     pub const RESPOND: &str = "respond";
     pub const ERROR: &str = "error";
+    pub const ABORT: &str = "abort";
     pub const TRY_FILES: &str = "try_files";
     pub const PHP_FASTCGI: &str = "php_fastcgi";
     pub const IMPORT: &str = "import";

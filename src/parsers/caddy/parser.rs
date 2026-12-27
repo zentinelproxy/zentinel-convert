@@ -139,7 +139,12 @@ impl CaddyParser {
             let (line_num, line) = lines[idx];
             let trimmed = line.trim();
 
-            if trimmed == "{" {
+            if trimmed.len() > 1 && trimmed.ends_with('{') && !trimmed.starts_with('#') {
+                let (directive, consumed) = Self::parse_directive_block(&lines[idx..], file)?;
+                directives.push(directive);
+                idx += consumed;
+                continue;
+            } else if trimmed == "{" {
                 depth += 1;
             } else if trimmed == "}" {
                 depth -= 1;
@@ -353,6 +358,9 @@ impl CaddyParser {
                 | super::directives::FILE_SERVER
                 | super::directives::RESPOND
                 | super::directives::HANDLE
+                | super::directives::ROUTE
+                | super::directives::ERROR
+                | super::directives::ABORT
         ) || (name == super::directives::REDIR && args.len() > 1);
         let is_matcher = |arg: &String| arg.starts_with(['@', '/']) || arg == "*";
         if takes_matcher && args.first().is_some_and(is_matcher) {

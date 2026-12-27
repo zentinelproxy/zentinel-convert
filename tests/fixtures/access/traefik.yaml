@@ -1,0 +1,43 @@
+# Access rules without an equivalent; see tests/loads_in_zentinel.rs
+entryPoints:
+  web:
+    address: ":80"
+http:
+  routers:
+    a:
+      rule: "Host(`a.example`)"
+      service: s
+      middlewares: [allow]
+    b:
+      rule: "Host(`b.example`)"
+      service: s
+      middlewares: [digest]
+    c:
+      rule: "Host(`c.example`)"
+      service: s
+      middlewares: [grouped]
+    d:
+      rule: "Host(`d.example`)"
+      service: s
+      middlewares: [elsewhere@file, hdr]
+  middlewares:
+    allow:
+      ipAllowList:
+        sourceRange: ["10.0.0.0/8"]
+    digest:
+      digestAuth:
+        users: ["x"]
+    grouped:
+      chain:
+        middlewares: [basic]
+    basic:
+      basicAuth:
+        users: ["x"]
+    hdr:
+      headers:
+        customRequestHeaders: {X-A: "1"}
+  services:
+    s:
+      loadBalancer:
+        servers:
+          - url: "http://10.0.1.1:80"

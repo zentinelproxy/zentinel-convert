@@ -173,6 +173,99 @@ fn caddy_conditions_are_not_dropped() {
     }
 }
 
+/// Which routes are closed, by name
+fn closed(fixture: &str, mode: AgentMode) -> (Config, Vec<String>) {
+    let (config, _) = converted(&format!("access/{fixture}"), mode);
+    let mut closed: Vec<_> = config
+        .routes
+        .iter()
+        .filter(|r| r.builtin_handler == Some(BuiltinHandler::NotFound))
+        .map(|r| r.id.clone())
+        .collect();
+    closed.sort();
+    (config, closed)
+}
+
+fn conditions(config: &Config, id: &str) -> String {
+    format!("{:?}", route(config, id).matches)
+}
+
+#[test]
+fn nginx_access_rules_close_routes() {
+    let (config, names) = closed("nginx.conf", AgentMode::Suggest);
+    let expected = [
+        "route_ht",
+        "route_inner",
+        "route_key",
+        "route_office",
+        "route_post",
+        "route_user",
+        "route_user-siblings",
+    ];
+    assert_eq!(names, expected);
+    // /office2 is behind the rule as well.
+    assert!(conditions(&config, "route_office").contains("PathRegex(\"^/office\")"));
+    // A regex here would take the requests of /user/open/.
+    assert!(conditions(&config, "route_user").contains("PathPrefix(\"/user\")"));
+    assert!(conditions(&config, "route_user-siblings").contains("^/user[^/]"));
+    assert!(route(&config, "route_user_open").upstream.is_some());
+    assert!(route(&config, "route_").upstream.is_some());
+
+    // With an agent on the route there is a check, so the route can serve.
+    let (config, names) = closed("nginx.conf", AgentMode::Auto);
+    assert!(!names.contains(&"route_user".to_string()), "{names:?}");
+    assert_eq!(route(&config, "route_user").filters, ["auth-agent"]);
+    // Who the client is says nothing about its address.
+    assert!(names.contains(&"route_office".to_string()), "{names:?}");
+}
+
+#[test]
+fn haproxy_access_rules_refuse() {
+    let (config, names) = closed("haproxy.cfg", AgentMode::Suggest);
+    let expected = [
+        "closed_route_0",
+        "refuse-11",
+        "refuse-9",
+        "refuse-9-2",
+        "web_route_0",
+    ];
+    assert_eq!(names, expected);
+    // Both definitions of the ACL count, and so does its -i.
+    assert!(conditions(&config, "refuse-9").contains("(?i)^/admin"));
+    assert!(conditions(&config, "refuse-9-2").contains("^/mgmt"));
+    assert_eq!(route(&config, "refuse-9").priority, Priority::CRITICAL);
+    // A rate limit is not a rule about who may enter.
+    assert!(route(&config, "web_default").upstream.is_some());
+}
+
+#[test]
+fn caddy_access_rules_close_routes() {
+    let (config, names) = closed("Caddyfile", AgentMode::Suggest);
+    assert_eq!(names.len(), 6, "{names:?}");
+    let open: Vec<_> = config
+        .routes
+        .iter()
+        .filter(|r| r.upstream.is_some())
+        .collect();
+    assert_eq!(open.len(), 2);
+    assert_eq!(open[0].filters, ["basicauth"]);
+    assert!(conditions(&config, &open[1].id).contains("b.example"));
+}
+
+#[test]
+fn traefik_access_rules_close_routes() {
+    let (config, names) = closed("traefik.yaml", AgentMode::Suggest);
+    assert_eq!(names, ["b", "d"]);
+    assert_eq!(route(&config, "a").filters, ["allow-waf"]);
+    assert_eq!(route(&config, "c").filters, ["basic-auth"]);
+}
+
+#[test]
+fn envoy_access_rules_close_routes() {
+    let (_, names) = closed("envoy.yaml", AgentMode::Suggest);
+    assert_eq!(names, ["v-0"]);
+}
+
 /// What no parser produces today is still written so that Zentinel reads it.
 #[test]
 fn every_part_of_the_representation_loads() {

@@ -1,7 +1,8 @@
 //! Caddy to IR mapping
 
-use super::{directives, CaddyConfig, Directive, SiteAddress, SiteBlock};
+use super::{directives, CaddyConfig, Directive, SiteAddress, SiteBlock, Snippet};
 use crate::ir::{
+    AccessRule,
     Agent, AgentConfig, AgentDetection, AgentType, AuthAgentConfig, AuthType, AuthTypeConfig,
     BindAddress, CompressionAlgorithm, CompressionFilterConfig, Confidence, ConversionWarning,
     Diagnostics, Endpoint, FailureMode, Filter, FilterConfig, FilterType, HeaderOperation,
@@ -43,6 +44,7 @@ pub fn map_caddy_to_ir(
         // Process site directives
         let (routes, upstreams, filters, agents) = process_site_block(
             site,
+            &config.snippets,
             &mut upstream_counter,
             ctx,
             &mut diagnostics,
@@ -173,6 +175,7 @@ fn create_listener_from_address(
 /// Process a site block and return routes, upstreams, filters, and agents
 fn process_site_block(
     site: &SiteBlock,
+    snippets: &[Snippet],
     upstream_counter: &mut u32,
     ctx: &ParseContext,
     diagnostics: &mut Diagnostics,
@@ -205,6 +208,8 @@ fn process_site_block(
             named_matchers.insert(matcher_name, matchers);
         }
     }
+
+    let mut rules = Vec::new();
 
     // Second pass: process directives
     for directive in &site.directives {
@@ -240,7 +245,7 @@ fn process_site_block(
                     filters.insert(name, filter);
                 }
             }
-            directives::BASICAUTH => {
+            directives::BASICAUTH | directives::BASIC_AUTH => {
                 if let Some(agent) = process_basicauth(directive, &site.location) {
                     agents.push(agent);
                 }
@@ -255,7 +260,7 @@ fn process_site_block(
                     agents.push(agent);
                 }
             }
-            directives::HANDLE | directives::HANDLE_PATH => {
+            directives::HANDLE | directives::HANDLE_PATH | directives::ROUTE => {
                 // Process nested handle blocks
                 let (sub_routes, sub_upstreams, sub_filters, sub_agents) =
                     process_handle_block(directive, &host_patterns, &named_matchers, upstream_counter, ctx, diagnostics);
@@ -269,18 +274,23 @@ fn process_site_block(
                     routes.push(route);
                 }
             }
-            directives::RESPOND => {
+            directives::RESPOND | directives::ERROR | directives::ABORT => {
                 if let Some(route) = process_respond(directive, &host_patterns, &named_matchers, ctx) {
                     routes.push(route);
                 }
             }
             directives::TLS => {
                 process_tls_directive(directive, diagnostics);
+                access_rules(std::slice::from_ref(directive), &mut rules);
             }
             directives::LOG => {
                 add_info(diagnostics, "Log directive detected - configure observability", Some(directive.location.clone()));
             }
             directives::IMPORT => {
+                let name = directive.args.first().map(String::as_str).unwrap_or_default();
+                if let Some(snippet) = snippets.iter().find(|s| s.name == name) {
+                    access_rules(&snippet.directives, &mut rules);
+                }
                 add_info(
                     diagnostics,
                     &format!("Import directive: {} - expand manually", directive.args.first().unwrap_or(&String::new())),
@@ -291,11 +301,28 @@ fn process_site_block(
                 // Named matcher definition, already processed
             }
             _ => {
+                access_rules(std::slice::from_ref(directive), &mut rules);
                 add_warning(
                     diagnostics,
                     &format!("Unhandled directive: {}", directive.name),
                     Some(directive.location.clone()),
                 );
+            }
+        }
+    }
+
+    for route in &mut routes {
+        for rule in &rules {
+            route.protect(rule);
+        }
+    }
+
+    // Caddy ignores case in paths, so a refusal has to.
+    for route in &mut routes {
+        let refuses = matches!(route.action, RouteAction::FixedResponse { status_code, .. } if status_code >= 400);
+        if refuses || !route.metadata.access_rules.is_empty() {
+            for matcher in &mut route.matchers {
+                ignore_path_case(matcher);
             }
         }
     }
@@ -888,6 +915,8 @@ fn process_handle_block(
         }
     }
 
+    let mut rules = Vec::new();
+
     // Process nested directives
     if let Some(block) = &directive.block {
         for sub in block {
@@ -916,7 +945,7 @@ fn process_handle_block(
                         routes.push(route);
                     }
                 }
-                directives::RESPOND => {
+                directives::RESPOND | directives::ERROR | directives::ABORT => {
                     if let Some(mut route) = process_respond(sub, &[], named_matchers, ctx) {
                         route.matchers.extend(handle_matchers.clone());
                         routes.push(route);
@@ -928,8 +957,13 @@ fn process_handle_block(
                         routes.push(route);
                     }
                 }
-                _ => {}
+                _ => access_rules(std::slice::from_ref(sub), &mut rules),
             }
+        }
+    }
+    for route in &mut routes {
+        for rule in &rules {
+            route.protect(rule);
         }
     }
 
@@ -979,14 +1013,20 @@ fn process_respond(
     named_matchers: &HashMap<String, Vec<RouteMatcher>>,
     ctx: &ParseContext,
 ) -> Option<Route> {
-    // `respond "text" 200`, or a status alone
+    // `respond "text" 200`, or a status alone; `error` is alike, and `abort`
+    // has no answer at all
+    let default_status = match directive.name.as_str() {
+        directives::ERROR => 500,
+        directives::ABORT => 403,
+        _ => 200,
+    };
     let (body, status_code) = match directive.args.as_slice() {
         [status] if status.len() == 3 && status.parse::<u16>().is_ok() => {
             (None, status.parse().unwrap_or(200))
         }
         args => (
             args.first().cloned(),
-            args.get(1).and_then(|s| s.parse().ok()).unwrap_or(200),
+            args.get(1).and_then(|s| s.parse().ok()).unwrap_or(default_status),
         ),
     };
 
@@ -1008,6 +1048,47 @@ fn process_respond(
 }
 
 /// Process TLS directive
+fn ignore_path_case(matcher: &mut RouteMatcher) {
+    match matcher {
+        // `/` alone would only make the regex win over other routes.
+        RouteMatcher::Path(path) if path.pattern != "/" => {
+            *path = path.at_least(true);
+        }
+        RouteMatcher::And { matchers } | RouteMatcher::Or { matchers } => {
+            matchers.iter_mut().for_each(ignore_path_case);
+        }
+        _ => {}
+    }
+}
+
+/// Find what restricts access in directives that are not converted
+fn access_rules(directives: &[Directive], rules: &mut Vec<AccessRule>) {
+    for directive in directives {
+        let auth = matches!(
+            directive.name.as_str(),
+            directives::BASICAUTH
+                | directives::BASIC_AUTH
+                | directives::FORWARD_AUTH
+                | "authorize"
+                | "authenticate"
+                | "jwtauth"
+        );
+        let refuses = matches!(
+            directive.name.as_str(),
+            "client_auth" | "coraza_waf" | "crowdsec" | directives::ABORT | directives::ERROR
+        );
+        if auth || refuses {
+            rules.push(AccessRule {
+                rule: format!("{} {}", directive.name, directive.args.join(" "))
+                    .trim()
+                    .to_string(),
+                auth,
+            });
+        }
+        access_rules(directive.block.as_deref().unwrap_or_default(), rules);
+    }
+}
+
 fn process_tls_directive(directive: &Directive, diagnostics: &mut Diagnostics) {
     if directive.args.is_empty() || directive.args.first().map(|s| s.as_str()) == Some("internal") {
         add_info(
