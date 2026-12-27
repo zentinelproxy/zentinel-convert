@@ -226,9 +226,9 @@ Access rules that stand on their own are treated the same way. Zentinel has no
 setting for them, so what they protect is closed until you add the protection:
 
 - A route behind nginx `allow`, `deny`, `auth_basic` or `auth_request`, an Envoy
-  RBAC filter, a Traefik middleware that is not converted, or Caddy `client_auth`
-  answers 404. The line it would have is next to it as a comment. Put an agent or
-  a firewall in front, then replace `builtin-handler` with that line.
+  RBAC filter or `source_prefix_ranges`, or a Traefik middleware that is not
+  converted, answers 404. The line it would have is next to it as a comment. Put
+  an agent or a firewall in front, then replace `builtin-handler` with that line.
 - An authentication rule does not close a route when an authentication agent is
   on it, for example with `--agents auto`. The agent then needs its own
   configuration.
@@ -237,9 +237,12 @@ setting for them, so what they protect is closed until you add the protection:
   closes the routes of that frontend or backend.
 - A list of denied addresses also closes the route, because Zentinel cannot check
   addresses. If you can do without the list, replace the line right away.
+- A route that asks for client certificates is closed as well. Zentinel can
+  require them only for a whole listener. If that fits, add `client-auth #true`
+  and `ca-file` to the `tls` block of the listener, remove any listener that does
+  not ask for them, and then replace the line.
 
-Not read at all are client certificates in Traefik TLS options and Envoy
-transport sockets, and files that a Caddy `import` names.
+Files that a Caddy `import` names are not read.
 
 The differences you are most likely to meet:
 

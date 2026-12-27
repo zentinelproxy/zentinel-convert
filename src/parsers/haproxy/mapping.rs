@@ -183,9 +183,10 @@ fn apply_access_rules(
             continue;
         }
 
-        let access = AccessRule {
-            rule: format!("{} {}", directive.name, directive.args_str()),
-            auth,
+        let rule = format!("{} {}", directive.name, directive.args_str());
+        let access = match directive.name.as_str() {
+            "bind" => AccessRule::client_certificate(rule),
+            _ => AccessRule { rule, auth },
         };
         let condition = directive.args.iter().position(|a| a == "if" || a == "unless");
         let alternatives = match condition {

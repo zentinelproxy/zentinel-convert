@@ -48,9 +48,12 @@ pub fn map_traefik_to_ir(
 
     // Map routers to routes
     for (name, router) in &config.http.routers {
-        if let Some(route) =
+        if let Some(mut route) =
             map_router(name, router, &config.http.middlewares, ctx, &mut diagnostics)
         {
+            if let Some(rule) = client_certificate_rule(router, &config) {
+                route.protect(&rule);
+            }
             zentinel.routes.push(route);
         }
     }
@@ -828,6 +831,42 @@ fn map_router(
     };
     rules.iter().for_each(|rule| route.protect(rule));
     Some(route)
+}
+
+/// The TLS options of a router, when they refuse clients without a certificate
+fn client_certificate_rule(router: &Router, config: &TraefikConfig) -> Option<AccessRule> {
+    // TLS of the router, or else of the entry points it is on; a router that
+    // names none is on all of them.
+    let named: Vec<Option<&String>> = match &router.tls {
+        Some(tls) => vec![tls.options.as_ref()],
+        None => config
+            .entry_points
+            .iter()
+            .filter(|(name, _)| {
+                router.entry_points.is_empty() || router.entry_points.contains(name)
+            })
+            .filter_map(|(_, entry_point)| entry_point.http.as_ref()?.tls.as_ref())
+            .map(|tls| tls.options.as_ref())
+            .collect(),
+    };
+    let defined = config.tls.as_ref().and_then(|tls| tls.options.as_ref());
+    named.into_iter().find_map(|name| {
+        let name = name.map_or("default", |n| n.strip_suffix("@file").unwrap_or(n));
+        let Some(options) = defined.and_then(|options| options.get(name)) else {
+            // Traefik has defaults of its own for `default` only.
+            return (name != "default").then(|| AccessRule {
+                rule: format!("TLS options {name} (not defined in this file)"),
+                auth: false,
+            });
+        };
+        let auth = options.client_auth.as_ref()?;
+        let required = match auth.client_auth_type.as_deref() {
+            Some("NoClientCert" | "RequestClientCert" | "VerifyClientCertIfGiven") => false,
+            Some(_) => true,
+            None => auth.ca_files.as_ref().is_some_and(|files| !files.is_empty()),
+        };
+        required.then(|| AccessRule::client_certificate(format!("clientAuth in TLS options {name}")))
+    })
 }
 
 /// Find what a middleware of a router became. One that may refuse requests and

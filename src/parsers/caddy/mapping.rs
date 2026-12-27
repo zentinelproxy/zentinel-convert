@@ -1075,8 +1075,16 @@ fn access_rules(directives: &[Directive], rules: &mut Vec<AccessRule>) {
         );
         let refuses = matches!(
             directive.name.as_str(),
-            "client_auth" | "coraza_waf" | "crowdsec" | directives::ABORT | directives::ERROR
+            "coraza_waf" | "crowdsec" | directives::ABORT | directives::ERROR
         );
+        if directive.name == "client_auth" {
+            // `request` and `verify_if_given` also let clients without one in.
+            let mode = directive.block.iter().flatten().find(|d| d.name == "mode");
+            let mode = mode.and_then(|d| d.args.first()).map(String::as_str);
+            if !matches!(mode, Some("request" | "verify_if_given")) {
+                rules.push(AccessRule::client_certificate("client_auth"));
+            }
+        }
         if auth || refuses {
             rules.push(AccessRule {
                 rule: format!("{} {}", directive.name, directive.args.join(" "))

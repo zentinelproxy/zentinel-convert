@@ -37,3 +37,11 @@ d.example {
     import locked
     reverse_proxy 10.0.0.1:80
 }
+e.example {
+    tls {
+        client_auth {
+            mode verify_if_given
+        }
+    }
+    reverse_proxy 10.0.0.9:80
+}
